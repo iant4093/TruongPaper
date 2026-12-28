@@ -324,14 +324,27 @@ pub async fn download_guest_workshop(
     );
     on_progress(95.0);
 
-    let destination = destination.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let extracted = staging.path().join("unpacked");
-        unpack_archive(&archive_path, &extracted)?;
-        let project = find_project(&extracted)?;
-        install_project(staging, &project, &destination)
+    unpack_and_install(staging, destination, move |extracted| {
+        unpack_archive(&archive_path, extracted)
     })
-    .await?
+    .await
+}
+
+// Only the cancellable future may publish into the shared destination. A worker
+// that finishes after cancellation drops its private temp directory instead.
+async fn unpack_and_install(
+    staging: tempfile::TempDir,
+    destination: &Path,
+    unpack: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let (staging, project) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let extracted = staging.path().join("unpacked");
+        unpack(&extracted)?;
+        let project = find_project(&extracted)?;
+        Ok((staging, project))
+    })
+    .await??;
+    install_project(staging, &project, destination)
 }
 
 fn safe_relative(path: &Path) -> bool {
@@ -482,6 +495,58 @@ mod tests {
     use super::*;
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
+    #[tokio::test]
+    async fn cancelled_unpack_cannot_publish_over_a_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("123");
+        let old = tempfile::tempdir_in(root.path()).unwrap();
+        let old_dir = old.path().to_owned();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let first = destination.clone();
+        let download = tokio::spawn(async move {
+            unpack_and_install(old, &first, move |out| {
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(5))?;
+                fs::create_dir_all(out)?;
+                fs::write(
+                    out.join("project.json"),
+                    br#"{"type":"scene","title":"Old"}"#,
+                )?;
+                Ok(())
+            })
+            .await
+        });
+        waiting.await.unwrap();
+        download.abort();
+        assert!(download.await.unwrap_err().is_cancelled());
+        unpack_and_install(
+            tempfile::tempdir_in(root.path()).unwrap(),
+            &destination,
+            |out| {
+                fs::create_dir_all(out)?;
+                fs::write(
+                    out.join("project.json"),
+                    br#"{"type":"scene","title":"New"}"#,
+                )?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while old_dir.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(destination.join("project.json")).unwrap(),
+            br#"{"type":"scene","title":"New"}"#
+        );
+    }
 
     #[test]
     fn classifies_provider_replies() {

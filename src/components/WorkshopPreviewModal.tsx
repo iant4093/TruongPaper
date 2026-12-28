@@ -5,7 +5,7 @@ import React, { useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
 import { errorMessage, isCancelMessage, useAppStore } from '../store/useAppStore';
-import { formatBytes, workshopTypeFromTags } from '../lib/paperFormat';
+import { formatBytes, wallpaperTypeLabel, workshopTypeFromTags } from '../lib/paperFormat';
 import { Badge } from './ui';
 import { Thumb } from './Thumb';
 import { useModalFocus } from '../lib/useModalFocus';
@@ -39,9 +39,10 @@ export const WorkshopPreviewModal: React.FC = () => {
     setStarting(null);
     setCancelling(false);
   }, [preview?.workshopId]);
+  const previewId = preview?.workshopId;
   React.useEffect(() => {
-    if (preview) void loadGuestAvailability([preview.workshopId]);
-  }, [preview?.workshopId, loadGuestAvailability]);
+    if (previewId) void loadGuestAvailability([previewId]);
+  }, [previewId, loadGuestAvailability]);
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => {
@@ -279,23 +280,26 @@ export const WorkshopPreviewModal: React.FC = () => {
                   <span style={{ fontSize: 12, color: 'var(--accent-cyan)', flex: 1 }}>
                     Added to your library
                   </span>
-                  {installed && monitorId && !installed.windowsOnly && (
-                    <button
-                      type="button"
-                      className="button button-primary"
-                      onClick={() => {
-                        selectWallpaper(installed.wallpaperId);
-                        void applyMonitorSource(monitorId, {
-                          kind: 'workshop',
-                          wallpaperId: installed.wallpaperId,
-                        }).then(closeWorkshopPreview, (err) =>
-                          toast.error(err, 'Could not set the wallpaper'),
-                        );
-                      }}
-                    >
-                      <MonitorSmartphone size={14} /> Apply Now
-                    </button>
-                  )}
+                  {installed &&
+                    monitorId &&
+                    !installed.windowsOnly &&
+                    wallpaperTypeLabel(installed.type) !== 'Unsupported' && (
+                      <button
+                        type="button"
+                        className="button button-primary"
+                        onClick={() => {
+                          selectWallpaper(installed.wallpaperId);
+                          void applyMonitorSource(monitorId, {
+                            kind: 'workshop',
+                            wallpaperId: installed.wallpaperId,
+                          }).then(closeWorkshopPreview, (err) =>
+                            toast.error(err, 'Could not set the wallpaper'),
+                          );
+                        }}
+                      >
+                        <MonitorSmartphone size={14} /> Apply Now
+                      </button>
+                    )}
                 </div>
               )}
             </div>

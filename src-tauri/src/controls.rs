@@ -95,8 +95,8 @@ pub fn validate_volume(volume: f32) -> Result<f32, String> {
 
 /// Moves per-display data stored under an old monitor id to its new id, for each
 /// `(old, new)` pair: the display's wallpaper, playlist position, pause and volume. Data already
-/// stored under the new id wins. Used once at startup on Windows, where ids moved from GDI
-/// names (`\\.\DISPLAY5`) to stable monitor ids.
+/// stored under the new id wins. Used at startup when switching from a Windows GDI name
+/// or a macOS display name to a persistent panel ID.
 pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> CoreResult<usize> {
     let mut moved = 0;
     let mut pause = load_pause(conn);
@@ -130,13 +130,66 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
     Ok(moved + usize::from(pause_changed) + usize::from(volumes_changed))
 }
 
-/// `(GDI name, stable id)` for every connected Windows display whose id changed.
-pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
+/// Old display name and stable ID for every connected panel whose ID changed.
+pub fn legacy_monitor_id_renames(_app: &AppHandle) -> Vec<(String, String)> {
+    #[cfg(target_os = "macos")]
+    return crate::commands::monitor::mac_legacy_monitor_ids(_app);
+    #[cfg(not(target_os = "macos"))]
     truongpaper_platform::display_identity::display_identities()
         .into_iter()
         .filter(|d| d.gdi_name != d.stable_id)
         .map(|d| (d.gdi_name, d.stable_id))
         .collect()
+}
+
+/// Legacy Mac profiles only know the display's name. Remember which physical panel
+/// had that name, including conflicts, so unplugging a twin cannot make an
+/// ambiguous name look unique on the next launch. A failed enumeration supplies
+/// no candidates and never marks the remaining profile as migrated.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_monitor_renames(
+    conn: &Connection,
+    candidates: &[(String, String)],
+    settings: &truongpaper_core::AppSettings,
+) -> CoreResult<Vec<(String, String)>> {
+    const KEY: &str = "mac_display_name_history";
+    let mut names = get_setting::<BTreeMap<String, Option<String>>>(conn, KEY)?.unwrap_or_default();
+    let before = names.clone();
+    for (name, id) in candidates {
+        let saved = names
+            .entry(name.clone())
+            .or_insert_with(|| Some(id.clone()));
+        if saved.as_ref() != Some(id) {
+            *saved = None;
+        }
+    }
+
+    // A second panel may have been unplugged before this version ever ran.
+    let mut duplicates = conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM monitor_assignments WHERE monitor_id = ?1
+                       UNION ALL SELECT 1 FROM playlist_positions WHERE monitor_id = ?1)",
+    )?;
+    let pause = load_pause(conn);
+    let volumes = load_monitor_volumes(conn);
+    let pending = crate::commands::backup::pending_display_ids(conn)?;
+    for (name, panel) in names.iter_mut().filter(|(_, panel)| panel.is_some()) {
+        let twin = format!("{name} #2");
+        if settings.photo_caption_by_monitor.contains_key(&twin)
+            || pause.monitors.contains_key(&twin)
+            || volumes.contains_key(&twin)
+            || pending.contains(&twin)
+            || duplicates.query_row([&twin], |r| r.get::<_, bool>(0))?
+        {
+            *panel = None;
+        }
+    }
+    if before != names {
+        set_setting(conn, KEY, &names)?;
+    }
+    Ok(names
+        .into_iter()
+        .filter_map(|(name, id)| Some((name, id?)))
+        .collect())
 }
 
 /// Applies the persisted pause and display volumes to the host. Called once during setup,
@@ -161,11 +214,19 @@ pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
 /// Event the frontend emits when the user selects a display in Studio: `{ "monitorId": "..." }`.
 pub const EVENT_SELECTED_MONITOR: &str = "ui://selected-monitor";
 
-/// Display currently selected in Studio (`None` until the UI reports one).
+const SETTING_SELECTED_MONITOR: &str = "selected_monitor";
+
+/// The last Studio selection also drives Next when launched at login without a webview.
 static SELECTED_MONITOR: Mutex<Option<String>> = parking_lot::const_mutex(None);
 
-pub fn set_selected_monitor(monitor_id: Option<String>) {
-    *SELECTED_MONITOR.lock() = monitor_id.filter(|id| !id.trim().is_empty());
+pub fn set_selected_monitor(monitor_id: Option<String>) -> bool {
+    let id = monitor_id.filter(|id| crate::commands::monitor::validate_monitor_id(id).is_ok());
+    let mut current = SELECTED_MONITOR.lock();
+    if *current == id {
+        return false;
+    }
+    *current = id;
+    true
 }
 
 pub fn selected_monitor() -> Option<String> {
@@ -181,10 +242,36 @@ fn parse_selected_payload(payload: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Tracks the Studio display selection so the tray and hotkeys act on it.
+fn persist_selected_monitor(conn: &Connection, id: &str) -> CoreResult<()> {
+    if get_setting::<String>(conn, SETTING_SELECTED_MONITOR)?.as_deref() != Some(id) {
+        set_setting(conn, SETTING_SELECTED_MONITOR, &id)?;
+    }
+    Ok(())
+}
+
+/// The picker checks the saved ID against live displays each time Next runs.
 pub fn listen_selected_monitor(app: &AppHandle) {
-    app.listen(EVENT_SELECTED_MONITOR, |event| {
-        set_selected_monitor(parse_selected_payload(event.payload()));
+    let db = app.state::<AppState>().db.clone();
+    set_selected_monitor(
+        get_setting(&db.lock(), SETTING_SELECTED_MONITOR)
+            .ok()
+            .flatten(),
+    );
+    app.listen(EVENT_SELECTED_MONITOR, move |event| {
+        if !set_selected_monitor(parse_selected_payload(event.payload())) {
+            return;
+        }
+        let db = db.clone();
+        // Never wait for SQLite in the native event handler. Read the latest choice
+        // after acquiring the database so queued writes cannot restore an older one.
+        tauri::async_runtime::spawn_blocking(move || {
+            let conn = db.lock();
+            if let Some(id) = selected_monitor() {
+                if let Err(err) = persist_selected_monitor(&conn, &id) {
+                    tracing::warn!("could not remember the selected display: {err}");
+                }
+            }
+        });
     });
 }
 
@@ -235,17 +322,29 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
     if !live_monitors(app).iter().any(|m| m.id == monitor_id) {
         return Err(format!("Monitor '{monitor_id}' is not connected"));
     }
+    let target = state.host.route_apply(monitor_id, true);
+    let monitor_id = target.as_str();
     let source = crate::db::monitor_sources(&state.db.lock())?
         .remove(monitor_id)
         .unwrap_or_default();
     match source {
         WallpaperSource::PhotoApi => {
-            rotate_photo_next(app, &photo, Some(monitor_id.to_string())).await?;
+            rotate_photo_next(app, &photo, Some(monitor_id.to_string()), true).await?;
             crate::scheduler::note_manual_rotation(Some(monitor_id), false);
             Ok(())
         }
         WallpaperSource::Playlist { .. } => {
+            let ticket = crate::commands::monitor::take_apply_ticket(monitor_id);
+            let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+            if crate::commands::monitor::apply_version(monitor_id) != ticket {
+                return Ok(());
+            }
+            let conn = state.db.lock();
+            if crate::db::monitor_sources(&conn)?.get(monitor_id) != Some(&source) {
+                return Ok(());
+            }
             crate::scheduler::request_next(monitor_id);
+            crate::commands::backup::forget_pending_display(&conn, monitor_id);
             Ok(())
         }
         WallpaperSource::Workshop { .. } => {
@@ -446,10 +545,57 @@ mod tests {
         );
         assert_eq!(parse_selected_payload(r#"{"monitorId":null}"#), None);
         assert_eq!(parse_selected_payload("garbage"), None);
-        set_selected_monitor(Some("DISPLAY-2".into()));
+        assert!(set_selected_monitor(Some("DISPLAY-2".into())));
+        assert!(!set_selected_monitor(Some("DISPLAY-2".into())));
         assert_eq!(selected_monitor().as_deref(), Some("DISPLAY-2"));
         set_selected_monitor(Some("  ".into()));
         assert_eq!(selected_monitor(), None);
+    }
+
+    #[test]
+    fn silent_start_recalls_the_last_display_and_falls_back_if_unplugged() {
+        let conn = test_db();
+        persist_selected_monitor(&conn, "A").unwrap();
+        persist_selected_monitor(&conn, "B").unwrap();
+        let writes = conn.total_changes();
+        persist_selected_monitor(&conn, "B").unwrap();
+        assert_eq!(conn.total_changes(), writes);
+        let saved = get_setting::<String>(&conn, SETTING_SELECTED_MONITOR).unwrap();
+        let monitors = [("A", true), ("B", false)];
+        let pick = |count| {
+            pick_target_monitor(saved.as_deref(), &monitors[..count], |m| m.0, |m| m.1).map(|m| m.0)
+        };
+        assert_eq!(pick(2), Some("B"));
+        assert_eq!(pick(1), Some("A"));
+        assert_eq!(pick(0), None);
+    }
+
+    #[test]
+    fn mac_monitor_history_rejects_twins_even_after_one_disconnects() {
+        let conn = test_db();
+        let settings = truongpaper_core::AppSettings::default();
+        let panels = [
+            ("Built-in".into(), "MAC-laptop".into()),
+            ("Studio".into(), "MAC-left".into()),
+            ("Studio".into(), "MAC-right".into()),
+            ("Desk".into(), "MAC-desk".into()),
+        ];
+        // A prior layout used two Desk panels, only one is attached at upgrade.
+        persist_monitor_volume(&conn, "Desk #2", 0.0).unwrap();
+        let expected = vec![panels[0].clone()];
+        assert_eq!(
+            mac_monitor_renames(&conn, &panels, &settings).unwrap(),
+            expected
+        );
+        assert_eq!(
+            mac_monitor_renames(&conn, &panels[..2], &settings).unwrap(),
+            expected
+        );
+        // The same name encountered later on a different panel is ambiguous too.
+        let replacement = [("Built-in".into(), "MAC-other".into())];
+        assert!(mac_monitor_renames(&conn, &replacement, &settings)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

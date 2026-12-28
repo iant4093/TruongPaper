@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use truongpaper_steam::local_import::MAX_IMPORT_BYTES;
@@ -111,6 +111,39 @@ fn safe_asset(path: &str, video: bool) -> bool {
     })
 }
 
+// Missing or empty, but otherwise valid, files can be repaired in Creator.
+// Do not classify directories or links as repairable project media.
+fn media_length(dir: &Path, file: &str) -> Result<u64> {
+    let path = dir.join("assets").join(file);
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(
+        meta.is_file() && library::is_strictly_within(&path, dir),
+        "File outside project."
+    );
+    Ok(meta.len())
+}
+
+fn remaining_media(dir: &Path, retained: &[String], limit: u64) -> Result<u64> {
+    let mut seen = HashSet::new();
+    let mut available = limit;
+    for file in retained {
+        ensure!(
+            safe_asset(file, true) || safe_asset(file, false),
+            "Invalid media name."
+        );
+        if seen.insert(file) {
+            available = available
+                .checked_sub(media_length(dir, file)?)
+                .context("Project media exceeds 4 GB.")?;
+        }
+    }
+    Ok(available)
+}
+
 /// Check the portable document independently from the editor. Only allow project-relative
 /// generated media names, including for copies of imported folders.
 fn validate(project: &Value, dir: &Path) -> Result<HashSet<String>> {
@@ -122,7 +155,16 @@ fn validate(project: &Value, dir: &Path) -> Result<HashSet<String>> {
 fn validate_document(
     project: &Value,
     dir: &Path,
+    missing: Option<&mut Vec<String>>,
+) -> Result<HashSet<String>> {
+    validate_with_limit(project, dir, missing, MAX_IMPORT_BYTES)
+}
+
+fn validate_with_limit(
+    project: &Value,
+    dir: &Path,
     mut missing: Option<&mut Vec<String>>,
+    limit: u64,
 ) -> Result<HashSet<String>> {
     ensure!(
         project["version"] == 1,
@@ -172,22 +214,18 @@ fn validate_document(
                 let file = layer["asset"].as_str().context("Missing media name")?;
                 ensure!(safe_asset(file, kind == "video"), "Invalid media name.");
                 if assets.insert(file.to_owned()) {
-                    let path = dir.join("assets").join(file);
-                    match check_file(&path, dir, MAX_IMPORT_BYTES) {
-                        Ok(len) => total += len,
-                        Err(e)
-                            if missing.is_some()
-                                && e.downcast_ref::<std::io::Error>().is_some_and(|err| {
-                                    err.kind() == std::io::ErrorKind::NotFound
-                                }) =>
-                        {
-                            if let Some(files) = missing.as_mut() {
-                                files.push(file.to_owned());
-                            }
-                        }
-                        Err(e) => return Err(e.context(format!("Cannot read {file}"))),
+                    let len =
+                        media_length(dir, file).with_context(|| format!("Cannot read {file}"))?;
+                    if len > 0 && len <= limit - total {
+                        total += len;
+                    } else if let Some(files) = missing.as_mut() {
+                        // Also allow a legacy oversize draft to open for removal/relink.
+                        files.push(file.to_owned());
+                    } else if len == 0 {
+                        bail!("Cannot read {file}: missing or empty media file.");
+                    } else {
+                        bail!("Project media exceeds 4 GB.");
                     }
-                    ensure!(total <= MAX_IMPORT_BYTES, "Project media exceeds 4 GB.");
                 }
             }
             "shape" | "particles" | "text" => {
@@ -283,10 +321,9 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_project(dir: &Path, project: &Value, preview: Option<&[u8]>) -> Result<()> {
+fn write_project_files(dir: &Path, project: &Value, preview: Option<&[u8]>) -> Result<()> {
     let data = serde_json::to_string(project)?;
     ensure!(data.len() <= MAX_DOCUMENT, "Project data is too large.");
-    validate(project, dir)?;
     if let Some(bytes) = preview {
         ensure!(
             bytes.len() <= 1024 * 1024 && bytes.starts_with(&[0xff, 0xd8, 0xff]),
@@ -303,17 +340,102 @@ fn write_project(dir: &Path, project: &Value, preview: Option<&[u8]>) -> Result<
     Ok(())
 }
 
-fn save(
+fn write_project(dir: &Path, project: &Value, preview: Option<&[u8]>) -> Result<()> {
+    validate(project, dir)?;
+    write_project_files(dir, project, preview)
+}
+
+// Only the generated files change during a save. Keep the assets in place
+// (playing videos may be open on Windows) and retain each replaced file
+// until the library transaction has committed. A new file has no backup.
+fn publish<T>(
+    dir: &Path,
+    stage: tempfile::TempDir,
+    files: &[&str],
+    register: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let previous = stage.path().join("previous");
+    fs::create_dir(&previous)?;
+    let mut changed = Vec::new();
+    let result = (|| {
+        for name in files {
+            let target = dir.join(name);
+            let backup = previous.join(name);
+            let existed = target.try_exists()?;
+            if existed {
+                ensure!(target.symlink_metadata()?.is_file(), "Invalid {name}.");
+                // Saving on a filesystem without hard links still works.
+                if fs::hard_link(&target, &backup).is_err() {
+                    fs::copy(&target, &backup)?;
+                }
+            }
+            fs::rename(stage.path().join(name), &target)?;
+            changed.push((target, existed.then_some(backup)));
+        }
+        register()
+    })();
+    if let Err(error) = result {
+        let mut failure = None;
+        for (target, backup) in changed.into_iter().rev() {
+            let restored = match backup {
+                Some(file) => fs::rename(file, target),
+                None => fs::remove_file(target),
+            };
+            if let Err(err) = restored {
+                failure = Some(err);
+            }
+        }
+        if let Some(err) = failure {
+            let saved = stage.keep();
+            bail!(
+                "{error}. Could not restore all files ({err}). Recovery files: {}",
+                saved.display()
+            );
+        }
+        return Err(error);
+    }
+    result
+}
+
+fn save_and_register<T>(
     root: &Path,
     id: &str,
     project: &Value,
     preview: Option<&[u8]>,
-) -> Result<DiscoveredWorkshopWallpaper> {
+    register: impl FnOnce(DiscoveredWorkshopWallpaper) -> Result<T>,
+) -> Result<T> {
     let dir = directory(root, id, true)?;
-    write_project(&dir, project, preview)?;
-    let mut item =
-        read_item_dir(&dir, &id["local:".len()..]).context("Cannot read saved wallpaper")?;
-    item.wallpaper_id = id.to_owned();
+    validate(project, &dir)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".creator-write-")
+        .tempdir_in(root)?;
+    write_project_files(stage.path(), project, preview)?;
+    let files = ["preview.jpg", "index.html", "creator.json", "project.json"];
+    publish(
+        &dir,
+        stage,
+        &files[usize::from(preview.is_none())..],
+        || {
+            let mut item = read_item_dir(&dir, &id["local:".len()..])
+                .context("Cannot read saved wallpaper")?;
+            item.wallpaper_id = id.to_owned();
+            register(item)
+        },
+    )
+}
+
+fn register_project(
+    conn: &rusqlite::Connection,
+    found: &DiscoveredWorkshopWallpaper,
+    fit: crate::models::IpcFitMode,
+) -> Result<WallpaperItem> {
+    let tx = conn.unchecked_transaction()?;
+    library::upsert_local(&tx, found).map_err(anyhow::Error::msg)?;
+    let item = db::get_wallpaper(&tx, &found.wallpaper_id)
+        .map_err(anyhow::Error::msg)?
+        .and_then(|row| row.to_item(fit))
+        .context("Cannot load saved project")?;
+    tx.commit()?;
     Ok(item)
 }
 
@@ -324,22 +446,36 @@ pub async fn creator_save(
     wallpaper_id: String,
     project: Value,
     preview: Option<Vec<u8>>,
+    create: Option<bool>,
 ) -> Result<WallpaperItem, String> {
+    let guard = library::lock_wallpaper_changes(&wallpaper_id).await;
     let root = library::local_dir(&state);
-    let (found, project) = work(move || {
-        let found = save(&root, &wallpaper_id, &project, preview.as_deref())?;
-        Ok((found, project))
+    let db = state.db.clone();
+    let fit = library::default_fit(&state);
+    let dir = root.join(wallpaper_id.trim_start_matches("local:"));
+    let saved = work(move || {
+        let _guard = guard;
+        // A removal that won the lock must not be undone by a stale autosave.
+        if !create.unwrap_or(false) {
+            ensure!(
+                db::get_wallpaper(&db.lock(), &wallpaper_id)
+                    .map_err(anyhow::Error::msg)?
+                    .is_some(),
+                "This project has been removed from the Library."
+            );
+        }
+        let item = save_and_register(
+            &root,
+            &wallpaper_id,
+            &project,
+            preview.as_deref(),
+            |found| register_project(&db.lock(), &found, fit),
+        )?;
+        Ok((item, project))
     })
-    .await?;
-    let row = {
-        let conn = state.db.lock();
-        library::upsert_local(&conn, &found)?;
-        db::get_wallpaper(&conn, &found.wallpaper_id)?
-    };
-    state.library.invalidate(Path::new(&found.install_dir));
-    let item = row
-        .and_then(|r| state.library.item(&r, library::default_fit(&state)))
-        .ok_or("Cannot load saved project")?;
+    .await;
+    state.library.invalidate(&dir);
+    let (item, project) = saved?;
     library::allow_previews(&app, &state, std::slice::from_ref(&item));
     if !state.host.monitors_showing(&item.wallpaper_id).is_empty() {
         state
@@ -359,6 +495,10 @@ pub async fn creator_save(
 }
 
 fn add_file(source: &Path, dir: &Path) -> Result<String> {
+    add_file_with_budget(source, dir, MAX_IMPORT_BYTES)
+}
+
+fn add_file_with_budget(source: &Path, dir: &Path, remaining: u64) -> Result<String> {
     let ext = source
         .extension()
         .and_then(|s| s.to_str())
@@ -373,9 +513,14 @@ fn add_file(source: &Path, dir: &Path) -> Result<String> {
         meta.is_file() && meta.len() > 0 && meta.len() <= MAX_IMPORT_BYTES,
         "Media must be a non-empty file under 4 GB."
     );
+    ensure!(meta.len() <= remaining, "Project media would exceed 4 GB.");
     let name = format!("{}.{ext}", token());
     let mut file = tempfile::NamedTempFile::new_in(dir.join("assets"))?;
-    std::io::copy(&mut fs::File::open(source)?, &mut file)?;
+    let copied = std::io::copy(&mut fs::File::open(source)?.take(remaining + 1), &mut file)?;
+    ensure!(
+        copied == meta.len(),
+        "The media changed during import. Try again."
+    );
     file.persist_noclobber(dir.join("assets").join(&name))?;
     Ok(name)
 }
@@ -386,13 +531,21 @@ pub async fn creator_add_asset(
     state: State<'_, AppState>,
     wallpaper_id: String,
     path: PathBuf,
+    retained: Vec<String>,
 ) -> Result<String, String> {
+    let guard = library::lock_wallpaper_changes(&wallpaper_id).await;
     let root = library::local_dir(&state);
     work(move || {
-        let dir = directory(&root, &wallpaper_id, true)?;
-        let name = add_file(&path, &dir)?;
-        app.asset_protocol_scope()
-            .allow_file(dir.join("assets").join(&name))?;
+        let _guard = guard;
+        let dir = directory(&root, &wallpaper_id, false)?;
+        fs::create_dir_all(dir.join("assets"))?;
+        let budget = remaining_media(&dir, &retained, MAX_IMPORT_BYTES)?;
+        let name = add_file_with_budget(&path, &dir, budget)?;
+        let file = dir.join("assets").join(&name);
+        if let Err(error) = app.asset_protocol_scope().allow_file(&file) {
+            let _ = fs::remove_file(file);
+            return Err(error.into());
+        }
         Ok(name)
     })
     .await
@@ -401,14 +554,17 @@ pub async fn creator_add_asset(
 // Undo can bring back a deleted layer until the user leaves the editor. Only
 // consider the session's own media names and recheck the committed document.
 fn release_media(root: &Path, id: &str, candidates: &[String]) -> Result<()> {
+    if managed(id) && !root.join(&id["local:".len()..]).try_exists()? {
+        return Ok(());
+    }
     let dir = directory(root, id, false)?;
     // A newly imported copy can be discarded before its very first save.
     // If a save exists, fail closed on unreadable data, but allow missing
     // originals so discarding a partial relink can still release its copies.
-    let used = if !dir.join("creator.json").try_exists()?
+    let unpublished = !dir.join("creator.json").try_exists()?
         && !dir.join("project.json").try_exists()?
-        && !dir.join("index.html").try_exists()?
-    {
+        && !dir.join("index.html").try_exists()?;
+    let used = if unpublished {
         HashSet::new()
     } else {
         validate_document(&load_document(&dir)?, &dir, Some(&mut Vec::new()))?
@@ -424,6 +580,11 @@ fn release_media(root: &Path, id: &str, candidates: &[String]) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    if unpublished {
+        // Only remove empty directories, never unexpected contents.
+        let _ = fs::remove_dir(dir.join("assets"));
+        let _ = fs::remove_dir(dir);
+    }
     Ok(())
 }
 
@@ -434,7 +595,12 @@ pub async fn creator_release_media(
     candidates: Vec<String>,
 ) -> Result<(), String> {
     let root = library::local_dir(&state);
-    work(move || release_media(&root, &wallpaper_id, &candidates)).await
+    let guard = library::lock_wallpaper_changes(&wallpaper_id).await;
+    work(move || {
+        let _guard = guard;
+        release_media(&root, &wallpaper_id, &candidates)
+    })
+    .await
 }
 
 fn copy_media(project: &Value, source: &Path, dest: &Path) -> Result<()> {
@@ -544,9 +710,13 @@ pub async fn creator_report(
 // Studio just the media this document uses, including when reopening after a restart.
 fn grant_media(app: &AppHandle, dir: &Path, doc: &Value, missing: &[String]) -> Result<()> {
     let scope = app.asset_protocol_scope();
+    // Conversion may expand compressed textures into several new PNGs.
+    // Enforce the same aggregate limit before handing the copy to Studio.
+    let mut remaining = MAX_IMPORT_BYTES;
+    let mut granted = HashSet::new();
     for layer in doc["layers"].as_array().into_iter().flatten() {
         if let Some(file) = layer["asset"].as_str() {
-            if missing.iter().any(|name| name == file) {
+            if missing.iter().any(|name| name == file) || !granted.insert(file) {
                 continue;
             }
             ensure!(
@@ -554,7 +724,9 @@ fn grant_media(app: &AppHandle, dir: &Path, doc: &Value, missing: &[String]) -> 
                 "Invalid media name."
             );
             let path = dir.join("assets").join(file);
-            check_file(&path, dir, MAX_IMPORT_BYTES)?;
+            remaining = remaining
+                .checked_sub(check_file(&path, dir, MAX_IMPORT_BYTES)?)
+                .context("Project media exceeds 4 GB.")?;
             scope.allow_file(path)?;
         }
     }
@@ -568,11 +740,17 @@ pub async fn creator_open(
     wallpaper_id: String,
     copy: bool,
     draft: Option<Value>,
+    create: Option<bool>,
 ) -> Result<Opened, String> {
+    let _guard = library::lock_wallpaper_changes(&wallpaper_id).await;
     let root = library::local_dir(&state);
     if !copy && managed(&wallpaper_id) {
         return work(move || {
-            let dir = directory(&root, &wallpaper_id, draft.is_some())?;
+            let dir = directory(
+                &root,
+                &wallpaper_id,
+                draft.is_some() && create.unwrap_or(false),
+            )?;
             let project = match draft {
                 Some(value) => {
                     ensure!(
@@ -617,7 +795,10 @@ pub async fn creator_open(
         let key = token();
         let install_dir = root.join(format!("creator-{key}"));
         fs::rename(dir, &install_dir)?;
-        grant_media(&app, &install_dir, &project, &[])?;
+        if let Err(err) = grant_media(&app, &install_dir, &project, &[]) {
+            let _ = fs::remove_dir_all(&install_dir);
+            return Err(err);
+        }
         Ok(Opened {
             wallpaper_id: format!("{PREFIX}{key}"),
             install_dir,

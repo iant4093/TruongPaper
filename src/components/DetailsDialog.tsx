@@ -10,7 +10,7 @@ import { Thumb } from './Thumb';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import {
-  WALLPAPER_TYPE_LABEL,
+  wallpaperTypeLabel,
   formatBytes,
   photoPreviewSrc,
   playlistPreviewSrc,
@@ -34,7 +34,11 @@ export const DetailsDialog: React.FC<{
   const playlist = useAppStore((s) =>
     s.playlists.find((p) => p.playlistId === s.selectedPlaylistId),
   );
-  useModalFocus(Boolean(photoSource || selected || playlist), dialogRef, onClose);
+  const hasSelection = Boolean(photoSource || selected || playlist);
+  useModalFocus(hasSelection, dialogRef, onClose);
+  useEffect(() => {
+    if (!hasSelection) onClose();
+  }, [hasSelection, onClose]);
   const monitor = useAppStore(
     useShallow((s) => {
       const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
@@ -65,6 +69,10 @@ export const DetailsDialog: React.FC<{
   const setLocalWallpaperProperty = useAppStore((s) => s.setLocalWallpaperProperty);
   const setLocalWallpaperAdjustments = useAppStore((s) => s.setLocalWallpaperAdjustments);
   const [applying, setApplying] = useState(false);
+  const removing = useAppStore(
+    (s) => !!selected && s.removingWallpaperIds.includes(selected.wallpaperId),
+  );
+  const unsupported = selected && wallpaperTypeLabel(selected.type) === 'Unsupported';
   const soundNote = useMacSoundCaptureMissing(
     Boolean(
       selected?.audioReactive &&
@@ -109,7 +117,6 @@ export const DetailsDialog: React.FC<{
     try {
       await deleteWallpaper(selected.wallpaperId);
       toast.success(`Removed ${selected.title}`);
-      onClose();
     } catch (err) {
       toast.error(err, 'Could not remove');
     }
@@ -166,12 +173,16 @@ export const DetailsDialog: React.FC<{
             )}
             {selected && (
               <div className="inspector-facts">
-                {WALLPAPER_TYPE_LABEL[selected.type]} · {formatBytes(selected.bytes)}
+                {wallpaperTypeLabel(selected.type)} · {formatBytes(selected.bytes)}
                 {selected.windowsOnly ? ' · Windows only' : ''}
               </div>
             )}
             <div className="inspector-buttons">
-              {current ? (
+              {removing ? (
+                <span role="status">Removing wallpaper…</span>
+              ) : unsupported ? (
+                <span role="note">This project type cannot play in TruongPaper.</span>
+              ) : current ? (
                 <span className="inspector-current">
                   <Check size={14} /> Current on this display
                 </span>
@@ -189,7 +200,7 @@ export const DetailsDialog: React.FC<{
                   {applying ? 'Applying…' : 'Set as wallpaper'}
                 </button>
               )}
-              {selected && onCreator && (
+              {selected && !unsupported && !removing && onCreator && (
                 <button
                   type="button"
                   className="button"
@@ -208,7 +219,7 @@ export const DetailsDialog: React.FC<{
                   )}
                 </button>
               )}
-              {selected && (
+              {selected && !unsupported && !removing && (
                 <button
                   type="button"
                   className="button"
@@ -229,7 +240,7 @@ export const DetailsDialog: React.FC<{
                 Sound reaction on Mac needs a loopback device such as BlackHole.
               </div>
             )}
-            {selected && (
+            {selected && !removing && (
               <div className="inspector-danger">
                 <button
                   type="button"
@@ -253,7 +264,9 @@ export const DetailsDialog: React.FC<{
                 onMore={() => onNavigate('playlists')}
               />
             ) : (
-              selected && (
+              selected &&
+              !unsupported &&
+              !removing && (
                 <>
                   <SceneReport messages={diagnostics} />
                   <PresetBar

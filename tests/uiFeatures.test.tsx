@@ -10,6 +10,7 @@ import { FeedbackHost } from '../src/components/Feedback';
 import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
+import { usePlaylistDrafts } from '../src/store/playlistDrafts';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
@@ -34,6 +35,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  usePlaylistDrafts.setState({ drafts: {} });
   localStorage.clear();
   useFeedback.setState({ toasts: [], confirm: null });
   useAppStore.setState(initial, true);
@@ -126,7 +128,68 @@ describe('toasts and confirmations', () => {
   });
 });
 
+describe('Studio in the tray', () => {
+  it('releases and restores the view when WebView2 keeps the document visible', async () => {
+    await openApp();
+    expect(document.hidden).toBe(false);
+    vi.useFakeTimers();
+    const visible = (studioVisible: boolean) => act(() => useAppStore.setState({ studioVisible }));
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    visible(false);
+    await advance(12000);
+    visible(true);
+    await advance(9000);
+    expect(tileEls().length).toBeGreaterThan(0);
+    visible(false);
+    await advance(21000);
+    expect(tileEls()).toHaveLength(0);
+    expect(document.hidden).toBe(false);
+    visible(true);
+    await advance(100);
+    expect(tileEls().length).toBeGreaterThan(0);
+  });
+});
+
 describe('Library cards', () => {
+  it('survives a saved Type sort and search for unsupported projects and keeps removal available', async () => {
+    localStorage.setItem('truongpaper.library', JSON.stringify({ sort: 'type', filter: 'all' }));
+    await openApp();
+    const previous = useAppStore.getState().wallpapers;
+    const unknown = {
+      ...previous[0],
+      title: 'Broken preset',
+      wallpaperId: 'local:bad',
+      type: 'preset' as never,
+    };
+    act(() => useAppStore.setState({ wallpapers: [...previous, unknown] }));
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search library' }), {
+      target: { value: 'unsupported' },
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'Details for Broken preset' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
+    expect(dialog.getByText(/cannot play/)).toBeTruthy();
+    expect(dialog.queryByRole('button', { name: 'Set as wallpaper' })).toBeNull();
+    expect(dialog.getByRole('button', { name: /Remove from library/ })).toBeTruthy();
+    act(() => useAppStore.setState({ wallpapers: previous, selectedWallpaperId: null }));
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+    act(() => useAppStore.getState().selectWallpaper(NEON));
+    expect(screen.queryByRole('dialog', { name: 'Wallpaper details' })).toBeNull();
+  });
+
+  it('does not offer Creator or cosmetic edits while removal is in progress', async () => {
+    await openApp();
+    fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' }));
+    act(() => useAppStore.setState({ removingWallpaperIds: [NEON] }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Wallpaper details' }));
+    expect(dialog.getByText(/Removing wallpaper/)).toBeTruthy();
+    expect(
+      dialog.queryByRole('button', { name: /creator|remove from library|favorite/i }),
+    ).toBeNull();
+    expect(dialog.queryByText('Master Volume')).toBeNull();
+  });
   it('applies from the full-width button and confirms with a toast', async () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
@@ -432,6 +495,47 @@ describe('VirtualGrid windowing', () => {
 });
 
 describe('Displays: Shows picker', () => {
+  it('copies the selected source and explains independent rotation on different displays', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const { monitors } = useAppStore.getState();
+    expect(monitors[0].activeSource).not.toEqual(monitors[1].activeSource);
+    const apply = vi.fn().mockResolvedValue(undefined);
+    act(() =>
+      useAppStore.setState({
+        selectedMonitorId: monitors[0].monitorId,
+        applyMonitorSource: apply,
+      }),
+    );
+    expect(screen.getByText(/each display rotates photos and playlists separately/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy source to all displays' }));
+    });
+    expect(apply.mock.calls).toEqual([[monitors[1].monitorId, monitors[0].activeSource]]);
+  });
+
+  it('shows the Windows mixer hint instead of an ineffective volume control for a program', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const { monitors, wallpapers } = useAppStore.getState();
+    const program = { ...wallpapers[0], type: 'application' as const };
+    act(() =>
+      useAppStore.setState({
+        selectedMonitorId: monitors[0].monitorId,
+        wallpapers: [program],
+        monitors: [
+          {
+            ...monitors[0],
+            volume: 0.6,
+            activeSource: { kind: 'workshop', wallpaperId: program.wallpaperId },
+            activeWallpaperId: program.wallpaperId,
+          },
+        ],
+      }),
+    );
+    expect(screen.getByText(/Windows volume mixer/)).toBeTruthy();
+    expect(screen.queryByRole('slider', { name: /Volume for/ })).toBeNull();
+  });
   it('lets each display show photos, one wallpaper or a playlist', async () => {
     await openApp();
     await goto('Displays', /^Displays$/);
@@ -592,7 +696,22 @@ describe('Playlists', () => {
     });
   });
 
-  it('invites you to create the first playlist', async () => {
+  it('keeps an unsaved playlist through navigation and blocks unattended updates until discard', async ({
+    onTestFinished,
+  }) => {
+    const api = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke(cmd: string, args?: { reason?: string | null }): Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const ipc = vi.spyOn(api, 'invoke');
+    onTestFinished(() => {
+      ipc.mockRestore();
+    });
+    const updateReason = () =>
+      ipc.mock.calls.filter(([cmd]) => cmd === 'set_auto_update_busy').at(-1)?.[1]?.reason;
     await openApp();
     await goto('Playlists', /^Playlists$/);
     await act(async () => {
@@ -602,7 +721,18 @@ describe('Playlists', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Create your first playlist' }));
     });
-    expect(screen.getByRole('textbox', { name: 'Playlist name' })).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), {
+      target: { value: 'Unsaved rotation' },
+    });
+    await goto('Photography', /^Ian Truong Photography$/);
+    await goto('Playlists', /^Playlists$/);
+    const editor = screen.getByRole('textbox', { name: 'Playlist name' }) as HTMLInputElement;
+    expect(editor.value).toBe('Unsaved rotation');
+    expect(localStorage.getItem('truongpaper.playlistDrafts')).toContain('Unsaved rotation');
+    await waitFor(() => expect(updateReason()).toBe('A playlist has unsaved changes'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(localStorage.getItem('truongpaper.playlistDrafts')).toBeNull();
+    await waitFor(() => expect(updateReason()).toBeNull());
   });
 
   it('uses plain labels instead of jargon', async () => {
@@ -738,6 +868,27 @@ describe('Photography page', () => {
     await act(async () => {
       await useAppStore.getState().applyMonitorSource('DISPLAY-1', before);
     });
+  });
+
+  it('identifies the photo from a playlist before offering to switch its source', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const { monitors, photoStatus } = useAppStore.getState();
+    const display = monitors[0];
+    const source = { kind: 'playlist' as const, playlistId: 'demo-playlist-1' };
+    expect(photoStatus?.currentPhotoByMonitor[display.monitorId]).toBeTruthy();
+    act(() =>
+      useAppStore.setState({
+        monitors: [
+          { ...display, activeSource: source, activeWallpaperId: null },
+          ...monitors.slice(1),
+        ],
+      }),
+    );
+    expect(screen.getByText(/is showing a photo from a playlist/)).toBeTruthy();
+    expect(screen.queryByText(/is not showing photos/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Switch to Photos' })).toBeTruthy();
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual(source);
   });
 
   it('saves only the final storage limit when leaving Photography immediately', async () => {
@@ -1000,6 +1151,31 @@ describe('shell', () => {
 });
 
 describe('Tray popover', () => {
+  it('retries the selected display’s video without taking it off its playlist', async () => {
+    await act(async () => {
+      render(<TrayApp />);
+    });
+    await screen.findByRole('button', { name: 'Next photo' });
+    const apply = vi.fn(async () => {});
+    const { monitors } = useAppStore.getState();
+    const m = monitors[1];
+    const source = { kind: 'playlist' as const, playlistId: 'demo-playlist-1' };
+    act(() =>
+      useAppStore.setState({
+        applyMonitorSource: apply,
+        selectedMonitorId: m.monitorId,
+        monitors: [monitors[0], { ...m, activeSource: source, activeWallpaperId: NEON }],
+        wallpaperErrors: { [m.monitorId]: { wallpaperId: NEON, message: 'Decoder stopped' } },
+      }),
+    );
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(apply.mock.calls).toEqual([[m.monitorId, source, NEON]]);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBe(retry);
+  });
+
   it('shows the system wallpaper with Next disabled until albums are available', async () => {
     await act(async () => {
       render(<TrayApp />);

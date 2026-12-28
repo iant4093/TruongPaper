@@ -116,6 +116,122 @@ fn s(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+const PENDING_WORKSHOP: &str = "backup_pending_workshop";
+
+/// Only the missing items travel forward, never an entire second copy of
+/// settings or playlists. The display value at import guards later choices.
+#[derive(Serialize, Deserialize)]
+struct PendingItem {
+    entry: LibraryIndexEntry,
+    favorite: bool,
+    properties: Option<Map<String, Value>>,
+    adjustments: Option<UniversalAdjustments>,
+    presets: Vec<WallpaperPreset>,
+    displays: BTreeMap<String, Option<WallpaperSource>>,
+}
+
+type PendingItems = BTreeMap<String, PendingItem>;
+
+fn pending_items(conn: &Connection) -> Result<PendingItems, String> {
+    Ok(truongpaper_core::get_setting(conn, PENDING_WORKSHOP)
+        .map_err(s)?
+        .unwrap_or_default())
+}
+
+/// A legacy display may appear only in the list of downloads still to come.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn pending_display_ids(
+    conn: &Connection,
+) -> truongpaper_core::CoreResult<HashSet<String>> {
+    let pending =
+        truongpaper_core::get_setting::<PendingItems>(conn, PENDING_WORKSHOP)?.unwrap_or_default();
+    Ok(pending
+        .into_values()
+        .flat_map(|item| item.displays.into_keys())
+        .collect())
+}
+
+/// Translate legacy Mac names before the connected-display check and before
+/// creating deferred Workshop assignments. Explicit UUID entries take priority.
+#[cfg(any(target_os = "macos", test))]
+fn remap_backup_displays(backup: &mut Backup, renames: &[(String, String)]) {
+    let mut captions = backup
+        .settings
+        .as_mut()
+        .and_then(|s| s.get_mut("photoCaptionByMonitor"))
+        .and_then(Value::as_object_mut);
+    for (old, new) in renames {
+        let twin = format!("{old} #2");
+        if backup.monitor_sources.contains_key(&twin)
+            || captions.as_ref().is_some_and(|map| map.contains_key(&twin))
+        {
+            continue;
+        }
+        if let Some(source) = backup.monitor_sources.remove(old) {
+            backup.monitor_sources.entry(new.clone()).or_insert(source);
+        }
+        if let Some(map) = captions.as_mut() {
+            if let Some(parts) = map.remove(old) {
+                map.entry(new.clone()).or_insert(parts);
+            }
+        }
+    }
+}
+
+/// The backup may have been imported with this panel disconnected. Move its
+/// deferred choice in the same transaction as the saved fallback it guards.
+pub(crate) fn migrate_pending_displays(
+    conn: &Connection,
+    renames: &[(String, String)],
+) -> truongpaper_core::CoreResult<usize> {
+    let Some(mut pending) = truongpaper_core::get_setting::<PendingItems>(conn, PENDING_WORKSHOP)?
+    else {
+        return Ok(0);
+    };
+    let mut moved = 0;
+    for (old, new) in renames.iter().filter(|(old, new)| old != new) {
+        let assigned = pending.values().any(|item| item.displays.contains_key(new))
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM monitor_assignments WHERE monitor_id = ?1)",
+                [new],
+                |r| r.get::<_, bool>(0),
+            )?;
+        for item in pending.values_mut() {
+            if let Some(previous) = item.displays.remove(old) {
+                if !assigned {
+                    item.displays.insert(new.clone(), previous);
+                }
+                moved += 1;
+            }
+        }
+    }
+    if moved > 0 {
+        truongpaper_core::set_setting(conn, PENDING_WORKSHOP, &pending)?;
+    }
+    Ok(moved)
+}
+
+/// A later explicit apply or Next wins even when it ends on the same source.
+pub(crate) fn forget_pending_display(conn: &Connection, monitor_id: &str) {
+    // Registration may already have removed the pending item while a favorite
+    // was decoding. Invalidate its staged apply even for Photos → Photos.
+    if let Some(count) = DISPLAY_COMMITS.lock().get_mut(monitor_id) {
+        *count = count.wrapping_add(1);
+    }
+    let Ok(mut pending) = pending_items(conn) else {
+        return;
+    };
+    let mut changed = false;
+    for item in pending.values_mut() {
+        changed |= item.displays.remove(monitor_id).is_some();
+    }
+    if changed {
+        if let Err(err) = truongpaper_core::set_setting(conn, PENDING_WORKSHOP, &pending) {
+            tracing::warn!("could not clear restored display choice: {err}");
+        }
+    }
+}
+
 /// Builds the backup from the database and the current settings (as JSON).
 pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String> {
     let rows = db::list_wallpapers(conn)?;
@@ -152,8 +268,23 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         .map_err(s)?
         .collect::<Result<_, _>>()
         .map_err(s)?;
+    backup.photo_favorites.extend(
+        truongpaper_core::get_setting::<Vec<String>>(
+            conn,
+            truongpaper_core::SETTING_PENDING_FAVORITES,
+        )
+        .map_err(s)?
+        .unwrap_or_default(),
+    );
+    backup.photo_favorites.sort();
+    backup.photo_favorites.dedup();
+    let waiting = pending_items(conn)?;
+    backup.favorites.retain(|id| !waiting.contains_key(id));
     for row in &rows {
         let id = row.wallpaper_id.clone();
+        if waiting.contains_key(&id) {
+            continue;
+        }
         backup.library_index.push(LibraryIndexEntry {
             wallpaper_id: id.clone(),
             title: row.title.clone(),
@@ -172,6 +303,31 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         let presets = list_presets(conn, &id)?;
         if !presets.is_empty() {
             backup.wallpaper_presets.insert(id, presets);
+        }
+    }
+    for (id, pending) in waiting {
+        backup.library_index.push(pending.entry);
+        if pending.favorite {
+            backup.favorites.push(id.clone());
+        }
+        if let Some(props) = pending.properties {
+            backup.wallpaper_properties.insert(id.clone(), props);
+        }
+        if let Some(adj) = pending.adjustments {
+            backup.wallpaper_adjustments.insert(id.clone(), adj);
+        }
+        if !pending.presets.is_empty() {
+            backup.wallpaper_presets.insert(id.clone(), pending.presets);
+        }
+        for (monitor, previous) in pending.displays {
+            if backup.monitor_sources.get(&monitor) == previous.as_ref() {
+                backup.monitor_sources.insert(
+                    monitor,
+                    WallpaperSource::Workshop {
+                        wallpaper_id: id.clone(),
+                    },
+                );
+            }
         }
     }
     Ok(backup)
@@ -229,8 +385,148 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
     serde_json::from_value(value).map_err(|e| format!("Invalid backup: {e}"))
 }
 
-/// Monitor sources stored by an import, so the caller can refresh what is shown.
-pub type AppliedSources = Vec<(String, WallpaperSource)>;
+// A click can arrive after staging, or finish while a restore is queued
+// behind its display lock. Track both without cancelling newer queued clicks.
+static DISPLAY_COMMITS: parking_lot::Mutex<BTreeMap<String, u64>> =
+    parking_lot::const_mutex(BTreeMap::new());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreTicket {
+    requested: u64,
+    committed: u64,
+}
+
+fn restore_ticket(monitor: &str) -> RestoreTicket {
+    RestoreTicket {
+        requested: crate::commands::monitor::apply_version(monitor),
+        committed: *DISPLAY_COMMITS
+            .lock()
+            .entry(monitor.to_owned())
+            .or_default(),
+    }
+}
+
+/// Live displays are committed by apply_source only after launch succeeds.
+/// Disconnected displays have no runtime and can be persisted immediately.
+pub type AppliedSources = Vec<(String, WallpaperSource, Option<RestoreTicket>)>;
+
+#[derive(Default)]
+struct RestoreContext {
+    live: HashSet<String>,
+    offline: HashSet<String>,
+}
+
+fn stage_source(
+    conn: &Connection,
+    monitor: &str,
+    source: &WallpaperSource,
+    connected: bool,
+    applied: &mut AppliedSources,
+) -> Result<(), String> {
+    let version = if connected {
+        Some(restore_ticket(monitor))
+    } else {
+        db::set_monitor_source(conn, monitor, source)?;
+        None
+    };
+    applied.push((monitor.to_owned(), source.clone(), version));
+    Ok(())
+}
+
+fn apply_wallpaper_data(
+    conn: &Connection,
+    id: &str,
+    favorite: bool,
+    properties: Option<&Map<String, Value>>,
+    adjustments: Option<&UniversalAdjustments>,
+    presets: &[WallpaperPreset],
+) -> Result<(), String> {
+    if favorite {
+        db::set_wallpaper_favorite(conn, id, true)?;
+    }
+    if let Some(props) = properties {
+        conn.execute(
+            "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
+                 WHERE wallpaper_id = ?3",
+            params![serde_json::to_string(props).map_err(s)?, now_ms(), id],
+        )
+        .map_err(s)?;
+    }
+    if let Some(adj) = adjustments {
+        db::set_adjustments(conn, id, &adj.sanitized())?;
+    }
+    for p in presets {
+        let name = p.name.trim();
+        if name.is_empty() || name.len() > 128 || p.preset_id.is_empty() {
+            continue;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO wallpaper_presets
+                    (preset_id, wallpaper_id, preset_name, user_properties_json,
+                     adjustments_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                p.preset_id,
+                id,
+                name,
+                serde_json::to_string(&p.properties).map_err(s)?,
+                serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
+                now_ms(),
+            ],
+        )
+        .map_err(s)?;
+    }
+    Ok(())
+}
+
+/// Called in the same SQLite transaction as registration, for both Refresh
+/// library and completed downloads. A failed replay leaves the item pending.
+pub(super) fn restore_registered<'a>(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = &'a str>,
+    host: &crate::host::WallpaperHost,
+) -> Result<AppliedSources, String> {
+    let mut pending = pending_items(conn)?;
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before = pending.len();
+    let mut applied = Vec::new();
+    for id in ids {
+        let Some(item) = pending.remove(id) else {
+            continue;
+        };
+        apply_wallpaper_data(
+            conn,
+            id,
+            item.favorite,
+            item.properties.as_ref(),
+            item.adjustments.as_ref(),
+            &item.presets,
+        )?;
+        let current = db::monitor_sources(conn)?;
+        for (monitor, previous) in item.displays {
+            if current.get(&monitor) == previous.as_ref() {
+                let source = WallpaperSource::Workshop {
+                    wallpaper_id: id.to_owned(),
+                };
+                stage_source(
+                    conn,
+                    &monitor,
+                    &source,
+                    // Restoring a saved volume can create a placeholder for an
+                    // unplugged display. Only a real runtime has a generation.
+                    host.monitor(&monitor).is_some_and(|rt| rt.generation != 0),
+                    &mut applied,
+                )?;
+            }
+        }
+    }
+    if pending.len() != before {
+        truongpaper_core::set_setting(conn, PENDING_WORKSHOP, &pending).map_err(s)?;
+    }
+    Ok(applied)
+}
 
 /// Applies everything except settings. Returns the summary (`settings = false`) and the monitor
 /// sources that were stored.
@@ -238,9 +534,18 @@ pub fn apply_backup(
     conn: &Connection,
     backup: &Backup,
 ) -> Result<(BackupSummary, AppliedSources), String> {
+    apply_backup_in(conn, backup, &RestoreContext::default())
+}
+
+fn apply_backup_in(
+    conn: &Connection,
+    backup: &Backup,
+    context: &RestoreContext,
+) -> Result<(BackupSummary, AppliedSources), String> {
     let existing: BTreeSet<String> = db::list_wallpapers(conn)?
         .into_iter()
         .map(|r| r.wallpaper_id)
+        .filter(|id| !context.offline.contains(id))
         .collect();
     let mut summary = BackupSummary::default();
 
@@ -250,57 +555,19 @@ pub fn apply_backup(
             Err(err) => tracing::warn!("backup import: playlist skipped: {err}"),
         }
     }
-    for id in &backup.favorites {
-        if existing.contains(id) {
-            db::set_wallpaper_favorite(conn, id, true)?;
-            summary.favorites += 1;
-        }
+    let favorites: HashSet<_> = backup.favorites.iter().collect();
+    for id in &existing {
+        let favorite = favorites.contains(id);
+        let props = backup.wallpaper_properties.get(id);
+        let adj = backup.wallpaper_adjustments.get(id);
+        let presets = backup
+            .wallpaper_presets
+            .get(id)
+            .map_or(&[][..], Vec::as_slice);
+        apply_wallpaper_data(conn, id, favorite, props, adj, presets)?;
+        summary.favorites += usize::from(favorite);
+        summary.wallpapers += usize::from(props.is_some() || adj.is_some());
     }
-    let mut touched = BTreeSet::new();
-    for (id, props) in &backup.wallpaper_properties {
-        if existing.contains(id) {
-            conn.execute(
-                "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
-                 WHERE wallpaper_id = ?3",
-                params![serde_json::to_string(props).map_err(s)?, now_ms(), id],
-            )
-            .map_err(s)?;
-            touched.insert(id.clone());
-        }
-    }
-    for (id, adj) in &backup.wallpaper_adjustments {
-        if existing.contains(id) {
-            db::set_adjustments(conn, id, &adj.sanitized())?;
-            touched.insert(id.clone());
-        }
-    }
-    for (id, presets) in &backup.wallpaper_presets {
-        if !existing.contains(id) {
-            continue;
-        }
-        for p in presets {
-            let name = p.name.trim();
-            if name.is_empty() || name.len() > 128 || p.preset_id.is_empty() {
-                continue;
-            }
-            conn.execute(
-                "INSERT OR IGNORE INTO wallpaper_presets
-                    (preset_id, wallpaper_id, preset_name, user_properties_json,
-                     adjustments_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    p.preset_id,
-                    id,
-                    name,
-                    serde_json::to_string(&p.properties).map_err(s)?,
-                    serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
-                    now_ms(),
-                ],
-            )
-            .map_err(s)?;
-        }
-    }
-    summary.wallpapers = touched.len();
 
     let known_playlists: BTreeSet<String> = db::list_playlists(conn)?
         .into_iter()
@@ -314,8 +581,13 @@ pub fn apply_backup(
             WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
         };
         if ok && !monitor.trim().is_empty() && monitor.len() <= 256 {
-            db::set_monitor_source(conn, monitor, source)?;
-            applied_sources.push((monitor.clone(), source.clone()));
+            stage_source(
+                conn,
+                monitor,
+                source,
+                context.live.contains(monitor),
+                &mut applied_sources,
+            )?;
         }
     }
     for album in &backup.saved_albums {
@@ -348,13 +620,44 @@ pub fn apply_backup(
         truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only).map_err(s)?;
     }
 
-    let missing: BTreeSet<String> = backup
-        .library_index
-        .iter()
-        .filter(|entry| !existing.contains(&entry.wallpaper_id))
-        .filter_map(|entry| entry.workshop_id.clone())
-        .filter(|id| !id.trim().is_empty())
-        .collect();
+    let current = db::monitor_sources(conn)?;
+    let mut pending = pending_items(conn)?;
+    pending.retain(|id, _| !existing.contains(id));
+    for p in pending.values_mut() {
+        p.displays
+            .retain(|id, _| !backup.monitor_sources.contains_key(id));
+    }
+    let mut missing = BTreeSet::new();
+    for entry in &backup.library_index {
+        let id = &entry.wallpaper_id;
+        let Some(workshop_id) = entry.workshop_id.as_ref().filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        if existing.contains(id) || id != &format!("workshop:{workshop_id}") {
+            continue;
+        }
+        missing.insert(workshop_id.clone());
+        let displays = backup.monitor_sources.iter()
+            .filter(|(m, src)| !m.trim().is_empty() && m.len() <= 256 &&
+                matches!(src, WallpaperSource::Workshop { wallpaper_id } if wallpaper_id == id))
+            .map(|(m, _)| (m.clone(), current.get(m).cloned())).collect();
+        pending.insert(
+            id.clone(),
+            PendingItem {
+                entry: entry.clone(),
+                favorite: favorites.contains(id),
+                properties: backup.wallpaper_properties.get(id).cloned(),
+                adjustments: backup.wallpaper_adjustments.get(id).copied(),
+                presets: backup
+                    .wallpaper_presets
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+                displays,
+            },
+        );
+    }
+    truongpaper_core::set_setting(conn, PENDING_WORKSHOP, &pending).map_err(s)?;
     summary.missing_workshop_ids = missing.into_iter().collect();
     Ok((summary, applied_sources))
 }
@@ -364,8 +667,16 @@ pub fn apply_backup_atomic(
     conn: &Connection,
     backup: &Backup,
 ) -> Result<(BackupSummary, AppliedSources), String> {
+    apply_backup_atomic_in(conn, backup, &RestoreContext::default())
+}
+
+fn apply_backup_atomic_in(
+    conn: &Connection,
+    backup: &Backup,
+    context: &RestoreContext,
+) -> Result<(BackupSummary, AppliedSources), String> {
     let tx = conn.unchecked_transaction().map_err(s)?;
-    let applied = apply_backup(&tx, backup)?;
+    let applied = apply_backup_in(&tx, backup, context)?;
     tx.commit().map_err(s)?;
     Ok(applied)
 }
@@ -406,6 +717,27 @@ fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+fn write_export(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if bytes.len() as u64 > MAX_BACKUP_BYTES {
+        return Err(
+            "The export exceeds the 10 MB import limit. Your previous file was kept.".into(),
+        );
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let write = || -> std::io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(target)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("Could not write {}: {e}", target.display()))
+}
+
 #[tauri::command]
 pub async fn backup_export(
     state: State<'_, AppState>,
@@ -419,7 +751,6 @@ pub async fn backup_export(
         let conn = state.db.lock();
         build_backup(&conn, settings)?
     };
-    let text = serde_json::to_string_pretty(&backup).map_err(s)?;
     let target = PathBuf::from(path);
     let summary = BackupSummary {
         settings: true,
@@ -429,8 +760,11 @@ pub async fn backup_export(
         missing_workshop_ids: Vec::new(),
     };
     tokio::task::spawn_blocking(move || {
-        std::fs::write(&target, text)
-            .map_err(|e| format!("Could not write {}: {e}", target.display()))
+        let mut bytes = serde_json::to_vec_pretty(&backup).map_err(s)?;
+        if bytes.len() as u64 > MAX_BACKUP_BYTES {
+            bytes = serde_json::to_vec(&backup).map_err(s)?;
+        }
+        write_export(&target, &bytes)
     })
     .await
     .map_err(s)??;
@@ -470,12 +804,9 @@ pub(crate) fn list_all_presets(
 pub async fn playlist_export(path: String, contents: String) -> Result<(), String> {
     check_playlist_export(&path, &contents)?;
     let target = PathBuf::from(path);
-    tokio::task::spawn_blocking(move || {
-        std::fs::write(&target, contents)
-            .map_err(|e| format!("Could not write {}: {e}", target.display()))
-    })
-    .await
-    .map_err(s)?
+    tokio::task::spawn_blocking(move || write_export(&target, contents.as_bytes()))
+        .await
+        .map_err(s)?
 }
 
 fn check_playlist_export(path: &str, contents: &str) -> Result<(), String> {
@@ -511,18 +842,44 @@ pub async fn backup_import(
     .await
     .map_err(s)??;
     let backup = parse_backup(&text)?;
+    #[cfg(target_os = "macos")]
+    let backup = {
+        let candidates = crate::commands::monitor::mac_legacy_monitor_ids(&app);
+        let mut backup = backup;
+        let settings = state.settings.lock();
+        let conn = state.db.lock();
+        let renames =
+            crate::controls::mac_monitor_renames(&conn, &candidates, &settings).map_err(s)?;
+        remap_backup_displays(&mut backup, &renames);
+        backup
+    };
 
     // The snapshot (VACUUM INTO) and the import both run off the async runtime; the import is
     // one transaction, so a failure part-way leaves the database as it was.
     let db = state.db.clone();
     let dir = state.app_data_dir.clone();
+    let live = crate::commands::monitor::live_monitors(&app)
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
     let applied = {
         let backup = backup.clone();
         tokio::task::spawn_blocking(move || {
+            // Rows may be temporarily offline. Reuse their settings on return,
+            // but keep them eligible for Download missing until then.
+            let rows = db::list_wallpapers(&db.lock())?;
+            let offline = rows
+                .into_iter()
+                .filter(|row| {
+                    row.workshop_id.is_some()
+                        && !Path::new(&row.install_dir).join("project.json").is_file()
+                })
+                .map(|row| row.wallpaper_id)
+                .collect();
             let conn = db.lock();
             backup_database(&conn, &dir)?;
             prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS);
-            apply_backup_atomic(&conn, &backup)
+            apply_backup_atomic_in(&conn, &backup, &RestoreContext { live, offline })
         })
         .await
         .map_err(s)??
@@ -556,29 +913,36 @@ pub async fn backup_import(
         }
     }
 
-    // Refresh connected displays whose source came from the backup. Displays that aren't
-    // connected keep their stored source for when they come back.
+    refresh_restored_displays(&app, &state, sources).await;
+    Ok(summary)
+}
+
+pub(super) async fn refresh_restored_displays(
+    app: &AppHandle,
+    state: &AppState,
+    sources: AppliedSources,
+) {
+    if sources.is_empty() {
+        return;
+    }
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
-        let live: HashSet<String> = crate::commands::monitor::live_monitors(&app)
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        for (monitor_id, source) in sources {
-            if !live.contains(&monitor_id) {
-                continue;
-            }
+        for (monitor_id, source, version) in sources {
+            let Some(version) = version else { continue };
             let res = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                crate::commands::monitor::apply_source(&app, &state, &photo, &monitor_id, &source)
+                if restore_ticket(&monitor_id) != version {
+                    continue;
+                }
+                crate::commands::monitor::apply_source(app, state, &photo, &monitor_id, &source)
                     .await
             };
             if let Err(err) = res {
                 tracing::debug!("backup import: {monitor_id} not refreshed: {err}");
+                continue;
             }
             crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
         }
     }
-    Ok(summary)
 }
 
 #[cfg(test)]
@@ -697,6 +1061,323 @@ mod tests {
         assert!(!is_favorite(&dst, "p2"));
         truongpaper_core::upsert_cached_photo(&dst, &photo("p1")).unwrap();
         assert!(is_favorite(&dst, "p1"));
+    }
+
+    #[test]
+    fn old_mac_backup_resolves_connected_panels_before_staging_and_keeps_uuid_values() {
+        let src = test_db();
+        let id = "workshop:72";
+        add_wallpaper(&src, id, Some("72"));
+        let wanted = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        for (display, source) in [
+            ("Laptop", WallpaperSource::None),
+            ("Desk", WallpaperSource::PhotoApi),
+            ("MAC-desk", WallpaperSource::None),
+            ("Dock", wanted.clone()),
+            ("Twin", WallpaperSource::None),
+            ("Twin #2", wanted.clone()),
+        ] {
+            db::set_monitor_source(&src, display, &source).unwrap();
+        }
+        let mut backup = build_backup(
+            &src,
+            json!({"photoCaptionByMonitor": {
+                "Laptop": {"album": true}, "Desk": {"time": true}, "MAC-desk": {"exif": true},
+                "Twin": {"album": true},
+            }}),
+        )
+        .unwrap();
+        remap_backup_displays(
+            &mut backup,
+            &[
+                ("Laptop".into(), "MAC-laptop".into()),
+                ("Desk".into(), "MAC-desk".into()),
+                ("Dock".into(), "MAC-dock".into()),
+                ("Twin".into(), "MAC-twin".into()),
+            ],
+        );
+        let captions = &backup.settings.as_ref().unwrap()["photoCaptionByMonitor"];
+        assert_eq!(captions["MAC-laptop"], json!({"album": true}));
+        assert_eq!(captions["MAC-desk"], json!({"exif": true}));
+        assert!(captions.get("Laptop").is_none() && captions.get("Desk").is_none());
+        assert!(captions.get("Twin").is_some());
+        assert_eq!(backup.monitor_sources["MAC-desk"], WallpaperSource::None);
+        assert!(!backup.monitor_sources.contains_key("MAC-twin"));
+        let conn = test_db();
+        let context = RestoreContext {
+            live: ["MAC-laptop".into(), "MAC-desk".into(), "MAC-dock".into()].into(),
+            ..Default::default()
+        };
+        let (_, staged) = apply_backup_atomic_in(&conn, &backup, &context).unwrap();
+        assert!(staged
+            .iter()
+            .any(|(m, _, v)| m == "MAC-laptop" && v.is_some()));
+        let pending = pending_items(&conn).unwrap();
+        assert!(pending[id].displays.contains_key("MAC-dock"));
+        assert!(!pending[id].displays.contains_key("Dock"));
+        assert!(crate::controls::mac_monitor_renames(
+            &conn,
+            &[("Twin".into(), "MAC-twin".into())],
+            &Default::default(),
+        )
+        .unwrap()
+        .is_empty());
+        add_wallpaper(&conn, id, Some("72"));
+        let host = crate::host::WallpaperHost::new();
+        let restored = restore_registered(&conn, [id], &host).unwrap();
+        assert!(restored.contains(&("MAC-dock".into(), wanted, None)));
+    }
+
+    #[test]
+    fn mac_profile_resolves_an_unplugged_displays_controls_and_pending_restore_on_return() {
+        use crate::controls;
+        let src = test_db();
+        let id = "workshop:73";
+        add_wallpaper(&src, id, Some("73"));
+        let wanted = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        db::set_monitor_source(&src, "Dock", &wanted).unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        let conn = test_db();
+        let mut settings = truongpaper_core::AppSettings::default();
+        settings
+            .photo_caption_by_monitor
+            .entry("Dock".into())
+            .or_default()
+            .album = true;
+        controls::persist_pause(&conn, Some("Dock"), true).unwrap();
+        controls::persist_monitor_volume(&conn, "Dock", 0.0).unwrap();
+        db::set_monitor_source(&conn, "Dock", &WallpaperSource::PhotoApi).unwrap();
+        apply_backup_atomic(&conn, &backup).unwrap();
+        let empty = controls::mac_monitor_renames(&conn, &[], &settings).unwrap();
+        crate::migrate_display_settings(&conn, &mut settings, &empty).unwrap();
+        assert!(pending_items(&conn).unwrap()[id]
+            .displays
+            .contains_key("Dock"));
+        let panels = [("Dock".into(), "MAC-dock".into())];
+        let renames = controls::mac_monitor_renames(&conn, &panels, &settings).unwrap();
+        crate::migrate_display_settings(&conn, &mut settings, &renames).unwrap();
+        assert!(settings.photo_caption_by_monitor["MAC-dock"].album);
+        assert!(controls::load_pause(&conn).monitors["MAC-dock"]);
+        assert_eq!(controls::load_monitor_volumes(&conn)["MAC-dock"], 0.0);
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()["MAC-dock"],
+            WallpaperSource::PhotoApi
+        );
+        let pending = pending_items(&conn).unwrap();
+        assert_eq!(
+            pending[id].displays["MAC-dock"],
+            Some(WallpaperSource::PhotoApi)
+        );
+        assert!(!pending[id].displays.contains_key("Dock"));
+        add_wallpaper(&conn, id, Some("73"));
+        let host = crate::host::WallpaperHost::new();
+        restore_registered(&conn, [id], &host).unwrap();
+        assert_eq!(db::monitor_sources(&conn).unwrap()["MAC-dock"], wanted);
+        assert_eq!(
+            crate::migrate_display_settings(&conn, &mut settings, &renames).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn delayed_workshop_restore_and_reexport_preserve_user_data_and_newer_choices() {
+        let id = "workshop:92";
+        let src = test_db();
+        add_wallpaper(&src, id, Some("92"));
+        db::set_wallpaper_favorite(&src, id, true).unwrap();
+        db::set_user_property(&src, id, "speed", &json!(3)).unwrap();
+        db::set_adjustments(
+            &src,
+            id,
+            &UniversalAdjustments {
+                zoom: 1.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db::save_preset(&src, id, "Night", IpcFitMode::Fill).unwrap();
+        let wanted = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        for display in ["M", "Changed"] {
+            db::set_monitor_source(&src, display, &wanted).unwrap();
+        }
+        truongpaper_core::restore_favorite(&src, "uncached").unwrap();
+        let original = build_backup(&src, json!({})).unwrap();
+        let first = test_db();
+        let (report, applied) = apply_backup_atomic(&first, &original).unwrap();
+        assert_eq!(report.missing_workshop_ids, ["92"]);
+        assert!(applied.is_empty());
+        db::set_monitor_source(&first, "Changed", &WallpaperSource::None).unwrap();
+
+        let interim = build_backup(&first, json!({})).unwrap();
+        assert_eq!(interim.monitor_sources["M"], wanted);
+        assert_eq!(interim.monitor_sources["Changed"], WallpaperSource::None);
+        assert_eq!(interim.photo_favorites, ["uncached"]);
+        assert_eq!(interim.wallpaper_presets[id].len(), 1);
+        assert_eq!(interim.favorites, [id]);
+        add_wallpaper(&first, id, Some("92"));
+        let host = crate::host::WallpaperHost::new();
+        host.set_monitor_volume("M", 0.4);
+        assert_eq!(host.monitor("M").unwrap().generation, 0);
+        let restored = restore_registered(&first, [id], &host).unwrap();
+        assert_eq!(restored, vec![("M".into(), wanted.clone(), None)]);
+        assert!(restore_registered(&first, [id], &host).unwrap().is_empty());
+        assert_eq!(
+            db::monitor_sources(&first).unwrap()["Changed"],
+            WallpaperSource::None
+        );
+        let after = build_backup(&first, json!({})).unwrap();
+        assert_eq!(after.library_index.len(), 1);
+        for exported in [interim, after] {
+            let second = test_db();
+            let parsed = parse_backup(&serde_json::to_string(&exported).unwrap()).unwrap();
+            apply_backup_atomic(&second, &parsed).unwrap();
+            add_wallpaper(&second, id, Some("92"));
+            restore_registered(&second, [id], &host).unwrap();
+            let row = db::get_wallpaper(&second, id).unwrap().unwrap();
+            assert!(row.is_favorite);
+            assert_eq!(row.user_properties()["speed"], 3);
+            assert_eq!(row.adjustments(IpcFitMode::Fill).zoom, 1.5);
+            assert_eq!(list_presets(&second, id).unwrap()[0].name, "Night");
+            assert_eq!(db::monitor_sources(&second).unwrap()["M"], wanted);
+            assert_eq!(
+                build_backup(&second, json!({})).unwrap().photo_favorites,
+                ["uncached"]
+            );
+        }
+    }
+
+    #[test]
+    fn live_restore_waits_for_activation_and_manual_selection_cancels_delayed_restore() {
+        let id = "workshop:77";
+        let src = test_db();
+        add_wallpaper(&src, id, Some("77"));
+        let source = WallpaperSource::Workshop {
+            wallpaper_id: id.into(),
+        };
+        db::set_monitor_source(&src, "A", &source).unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        let conn = test_db();
+        add_wallpaper(&conn, id, Some("77"));
+        db::set_monitor_source(&conn, "A", &WallpaperSource::PhotoApi).unwrap();
+        conn.execute(
+            "UPDATE monitor_assignments SET current_photo_id = 'old'",
+            [],
+        )
+        .unwrap();
+        let mut context = RestoreContext {
+            live: HashSet::from(["A".to_owned()]),
+            ..Default::default()
+        };
+        let (_, queued) = apply_backup_atomic_in(&conn, &backup, &context).unwrap();
+        assert!(queued[0].2.is_some());
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()["A"],
+            WallpaperSource::PhotoApi
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id='A'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "old"
+        );
+        context.offline.insert(id.into());
+        let (summary, queued) = apply_backup_atomic_in(&conn, &backup, &context).unwrap();
+        assert!(queued.is_empty());
+        assert_eq!(summary.missing_workshop_ids, ["77"]);
+        assert_eq!(
+            build_backup(&conn, json!({})).unwrap().library_index.len(),
+            1
+        );
+        let host = crate::host::WallpaperHost::new();
+        host.ensure_photo_runtime("A");
+        let queued = restore_registered(&conn, [id], &host).unwrap();
+        assert!(queued[0].2.is_some());
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()["A"],
+            WallpaperSource::PhotoApi
+        );
+        apply_backup_atomic_in(&conn, &backup, &context).unwrap();
+        forget_pending_display(&conn, "A");
+        assert!(restore_registered(&conn, [id], &host).unwrap().is_empty());
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()["A"],
+            WallpaperSource::PhotoApi
+        );
+    }
+
+    #[tokio::test]
+    async fn workshop_restore_cannot_undo_a_favorite_already_decoding_at_registration() {
+        let monitor = "restore-during-favorite";
+        let id = "workshop:456";
+        let src = test_db();
+        add_wallpaper(&src, id, Some("456"));
+        db::set_monitor_source(
+            &src,
+            monitor,
+            &WallpaperSource::Workshop {
+                wallpaper_id: id.to_owned(),
+            },
+        )
+        .unwrap();
+        let conn = test_db();
+        let host = crate::host::WallpaperHost::new();
+        host.ensure_photo_runtime(monitor);
+        db::set_monitor_source(&conn, monitor, &WallpaperSource::PhotoApi).unwrap();
+        apply_backup_atomic_in(
+            &conn,
+            &build_backup(&src, json!({})).unwrap(),
+            &RestoreContext {
+                live: HashSet::from([monitor.to_owned()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // A user has already picked a different photo while still on Photos.
+        let click = crate::commands::monitor::take_apply_ticket(monitor);
+        let guard = crate::commands::monitor::lock_monitor_apply(monitor).await;
+        add_wallpaper(&conn, id, Some("456"));
+        let staged = restore_registered(&conn, [id], &host).unwrap();
+        let captured = staged[0].2.unwrap();
+        assert_eq!(captured, restore_ticket(monitor));
+        assert_eq!(captured.requested, click);
+        truongpaper_core::assign_photo_to_monitor(&conn, monitor, "favorite").unwrap();
+        forget_pending_display(&conn, monitor);
+        drop(guard);
+        let _apply = crate::commands::monitor::lock_monitor_apply(monitor).await;
+        assert_ne!(captured, restore_ticket(monitor));
+        assert_eq!(crate::commands::monitor::apply_version(monitor), click);
+        assert_eq!(
+            db::monitor_sources(&conn).unwrap()[monitor],
+            WallpaperSource::PhotoApi
+        );
+        let before_next = restore_ticket(monitor);
+        crate::commands::monitor::take_apply_ticket(monitor);
+        assert_ne!(before_next, restore_ticket(monitor));
+    }
+
+    #[test]
+    fn export_round_trips_at_the_limit_and_never_replaces_an_older_file_when_too_large() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("backup.json");
+        let mut text = r#"{"format":"truongpaper-backup","version":1}"#.to_owned();
+        text.push_str(&" ".repeat(MAX_BACKUP_BYTES as usize - text.len()));
+        write_export(&path, text.as_bytes()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(parse_backup(&saved).is_ok());
+        text.push(' ');
+        assert!(write_export(&path, text.as_bytes()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        assert!(parse_backup(&text).is_err());
     }
 
     #[test]

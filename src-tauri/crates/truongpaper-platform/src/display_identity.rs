@@ -11,7 +11,51 @@
 //! connector, and its EDID friendly name ("DELL U2720Q"). The path without the `\\?\` prefix
 //! and the trailing interface GUID becomes the monitor id.
 //!
-//! On other platforms the OS display name is already stable and is used as is.
+//! On macOS two panels can share the same name. Use their CoreGraphics display UUIDs.
+
+/// Quartz coordinates are global points. A point inside the panel avoids boundary
+/// ambiguity and lets us match Tauri's displays without relying on enumeration order.
+#[cfg(target_os = "macos")]
+pub fn mac_display_id_at(x: f64, y: f64) -> Option<String> {
+    use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+    use core_foundation::string::{CFString, CFStringRef};
+    use core_graphics::geometry::CGPoint;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGGetDisplaysWithPoint(
+            point: CGPoint,
+            max: u32,
+            displays: *mut u32,
+            count: *mut u32,
+        ) -> i32;
+        fn CGDisplayCreateUUIDFromDisplayID(id: u32) -> CFTypeRef;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFUUIDCreateString(allocator: *const std::ffi::c_void, uuid: CFTypeRef) -> CFStringRef;
+    }
+
+    let mut id = 0;
+    let mut count = 0;
+    // SAFETY: the single-display buffer has capacity one. Both Create results are owned,
+    // checked for null, then released exactly once (the string by CFString's Drop).
+    unsafe {
+        if CGGetDisplaysWithPoint(CGPoint::new(x, y), 1, &mut id, &mut count) != 0 || count == 0 {
+            return None;
+        }
+        let uuid = CGDisplayCreateUUIDFromDisplayID(id);
+        if uuid.is_null() {
+            return None;
+        }
+        let name = CFUUIDCreateString(std::ptr::null(), uuid);
+        CFRelease(uuid);
+        if name.is_null() {
+            return None;
+        }
+        Some(format!("MAC-{}", CFString::wrap_under_create_rule(name)))
+    }
+}
 
 /// The monitor behind one OS display device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +109,7 @@ pub fn display_names(friendly: &[Option<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Identity of every active display (empty off Windows, where OS names are already stable).
+/// Identity of every active Windows display (macOS is matched by coordinates instead).
 pub fn display_identities() -> Vec<DisplayIdentity> {
     #[cfg(target_os = "windows")]
     {

@@ -82,7 +82,7 @@ export const WorkshopBrowser: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [query, retry]);
+  }, [pager, query, retry]);
 
   useEffect(() => {
     if (data?.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));

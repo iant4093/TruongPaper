@@ -24,6 +24,9 @@ vi.mock('@tauri-apps/api/event', () => ({
 import { legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
+import { usePlaylistDrafts } from '../src/store/playlistDrafts';
+import { wallpaperWrites } from '../src/lib/writeQueue';
+import type { WallpaperItem, Playlist } from '../src/types/ipc';
 
 const status = {
   filterMode: 'all',
@@ -111,6 +114,8 @@ describe('store → invoke() contract', () => {
       ].sort(),
     );
     expect(useAppStore.getState().selectedMonitorId).toBe('M1');
+    const { emit } = await import('@tauri-apps/api/event');
+    expect(emit).toHaveBeenCalledWith('ui://selected-monitor', { monitorId: 'M1' });
     expect(useAppStore.getState().selectedWallpaperId).toBeNull();
   });
 
@@ -407,6 +412,7 @@ describe('store → listen() event wiring', () => {
         'steam-auth://need-2fa',
         'steam-auth://qr-matrix',
         'steam-download://progress',
+        'studio://visibility',
         'system-power',
         'ui://selected-monitor',
         'wallpaper://changed',
@@ -416,6 +422,11 @@ describe('store → listen() event wiring', () => {
         'wallpaper://span-unsupported',
       ].sort(),
     );
+
+    listeners.get('studio://visibility')!({ payload: false });
+    expect(useAppStore.getState().studioVisible).toBe(false);
+    listeners.get('studio://visibility')!({ payload: true });
+    expect(useAppStore.getState().studioVisible).toBe(true);
 
     // A QR from a closed or replaced sign-in must not reopen the window.
     listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } });
@@ -492,6 +503,26 @@ describe('store → listen() event wiring', () => {
 });
 
 describe('shared display selection', () => {
+  it('replays a remembered second display to native Next and publishes the hotplug fallback', async () => {
+    const { emit } = await import('@tauri-apps/api/event');
+    const emitMock = vi.mocked(emit);
+    let displays = [{ monitorId: 'M1' }, { monitorId: 'M2' }];
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'monitors_list' ? displays : (responses[cmd] ?? null),
+    );
+    useAppStore.setState({ selectedMonitorId: 'M2' });
+    emitMock.mockClear();
+    await useAppStore.getState().initAppListeners();
+    expect(emitMock).toHaveBeenCalledWith('ui://selected-monitor', { monitorId: 'M2' });
+    emitMock.mockClear();
+    displays = [{ monitorId: 'M1' }];
+    listeners.get('monitors://changed')!({ payload: null });
+    await vi.waitFor(() =>
+      expect(emitMock).toHaveBeenCalledWith('ui://selected-monitor', { monitorId: 'M1' }),
+    );
+    expect(useAppStore.getState().selectedMonitorId).toBe('M1');
+  });
+
   it('persists, emits to other windows and applies incoming selections without echoing', async () => {
     const { emit } = await import('@tauri-apps/api/event');
     const emitMock = vi.mocked(emit);
@@ -528,7 +559,174 @@ describe('shared display selection', () => {
   });
 });
 
+describe('Library refresh and removal', () => {
+  const saved: WallpaperItem = {
+    wallpaperId: 'workshop:1',
+    workshopId: '1',
+    title: 'Old',
+    type: 'scene',
+    previewPath: 'preview.png',
+    installDir: 'example',
+    bytes: 1,
+    audioReactive: false,
+    windowsOnly: false,
+    projectJson: { type: 'scene', title: 'Old', file: 'scene.json' },
+    adjustments: {
+      volume: 0.5,
+      muted: false,
+      audioSensitivity: 1,
+      playbackSpeed: 1,
+      fitMode: 'fill',
+      zoom: 1.5,
+      offsetX: 0,
+      offsetY: 0,
+      brightness: 0,
+      contrast: 1,
+      saturation: 1,
+      hueShift: 0,
+    },
+    userProperties: { speed: 5 },
+  };
+
+  it('replaces metadata, removes offline tiles, and keeps a write that was active at scan start', async () => {
+    const missing = { ...saved, wallpaperId: 'workshop:2', workshopId: '2' };
+    useAppStore.setState({
+      wallpapers: [saved, missing],
+      selectedWallpaperId: missing.wallpaperId,
+    });
+    let release!: () => void;
+    const pending = wallpaperWrites.schedule(
+      'prop:workshop:1:speed',
+      () =>
+        new Promise<void>((done) => {
+          release = done;
+        }),
+    );
+    wallpaperWrites.flush();
+    const renamed = { ...saved, title: 'Renamed', userProperties: { speed: 1 } };
+    invokeMock.mockResolvedValueOnce([renamed]).mockResolvedValueOnce({});
+    const refresh = useAppStore.getState().syncLocalSteamFolders();
+    release();
+    await pending;
+    await refresh;
+    expect(useAppStore.getState().wallpapers).toEqual([
+      { ...renamed, userProperties: { speed: 5 } },
+    ]);
+    expect(useAppStore.getState().selectedWallpaperId).toBeNull();
+  });
+
+  it('shows restored presets for a returning item alongside a preset saved during the scan', async () => {
+    const id = saved.wallpaperId;
+    const old = {
+      wallpaperId: id,
+      presetId: 'p1',
+      name: 'Night',
+      adjustments: saved.adjustments,
+      properties: { speed: 1 },
+    };
+    const restored = { ...old, presetId: 'p2', name: 'Dawn' };
+    const added = { ...old, presetId: 'p3', name: 'Day' };
+    useAppStore.setState({ presetsByWallpaper: { [id]: [old] } });
+    invokeMock.mockResolvedValueOnce([saved]).mockResolvedValueOnce({ [id]: [old, restored] });
+    const scan = useAppStore.getState().syncLocalSteamFolders();
+    useAppStore.setState({ presetsByWallpaper: { [id]: [old, added] } });
+    await scan;
+    expect(useAppStore.getState().presetsByWallpaper[id]).toEqual([old, restored, added]);
+  });
+
+  it('does not resurrect a deleted item or lose a concurrent arrival during refresh', async () => {
+    useAppStore.setState({ wallpapers: [saved] });
+    invokeMock.mockResolvedValueOnce([saved]).mockResolvedValueOnce({});
+    const refresh = useAppStore.getState().syncLocalSteamFolders();
+    const other = { ...saved, wallpaperId: 'local:new' };
+    useAppStore.setState({ wallpapers: [other] });
+    await refresh;
+    expect(useAppStore.getState().wallpapers).toEqual([other]);
+  });
+
+  it('disables duplicate removal and prunes both the saved playlist and its unsaved draft', async () => {
+    const playlist: Playlist = {
+      playlistId: 'p',
+      name: 'Mix',
+      mode: 'mixed',
+      intervalSeconds: 60,
+      items: [{ kind: 'workshop', wallpaperId: saved.wallpaperId }, { kind: 'photo_api_draw' }],
+    };
+    useAppStore.setState({ wallpapers: [saved], playlists: [playlist] });
+    usePlaylistDrafts.getState().edit({ ...playlist, name: 'Edited' });
+    let release!: () => void;
+    invokeMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          release = done;
+        }),
+    );
+    const removing = useAppStore.getState().deleteWallpaper(saved.wallpaperId);
+    expect(useAppStore.getState().removingWallpaperIds).toEqual([saved.wallpaperId]);
+    await expect(useAppStore.getState().deleteWallpaper(saved.wallpaperId)).rejects.toThrow();
+    await expect(useAppStore.getState().savePlaylist(playlist)).rejects.toThrow(/removal/);
+    expect(calls().some(([name]) => name === 'playlist_save')).toBe(false);
+    const unrelated = { ...playlist, playlistId: 'other', items: playlist.items.slice(1) };
+    invokeMock.mockResolvedValueOnce(unrelated);
+    await expect(useAppStore.getState().savePlaylist(unrelated)).resolves.toEqual(unrelated);
+    release();
+    await removing;
+    expect(useAppStore.getState().removingWallpaperIds).toEqual([]);
+    const kept = [{ kind: 'photo_api_draw' }];
+    expect(useAppStore.getState().playlists[0].items).toEqual(kept);
+    expect(usePlaylistDrafts.getState().drafts.p).toEqual({
+      ...playlist,
+      name: 'Edited',
+      items: kept,
+    });
+    const draft = usePlaylistDrafts.getState().drafts.p!;
+    invokeMock.mockResolvedValueOnce(draft);
+    await useAppStore.getState().savePlaylist(draft);
+    expect(invokeMock).toHaveBeenLastCalledWith('playlist_save', {
+      playlist: { ...draft, items: kept },
+    });
+    usePlaylistDrafts.getState().discard('p');
+  });
+
+  it('sends the confirmed revision and reloads a newer project when deletion is rejected', async () => {
+    const project = {
+      ...saved,
+      projectJson: { ...saved.projectJson, truongpaper: { version: 1, revision: 'old' } },
+    };
+    const newer = { ...saved, title: 'Eclipse' };
+    useAppStore.setState({ wallpapers: [project] });
+    invokeMock.mockRejectedValueOnce(new Error('changed')).mockResolvedValueOnce([newer]);
+    await expect(useAppStore.getState().deleteWallpaper(saved.wallpaperId)).rejects.toThrow(
+      'changed',
+    );
+    expect(invokeMock.mock.calls[0][1]).toEqual({
+      wallpaperId: saved.wallpaperId,
+      expectedRevision: 'old',
+    });
+    expect(useAppStore.getState().wallpapers).toEqual([newer]);
+    expect(useAppStore.getState().removingWallpaperIds).toEqual([]);
+  });
+});
+
 describe('error cards, diagnostics and downloads', () => {
+  it('keeps a retry error until the matching wallpaper reports a successful load', async () => {
+    await useAppStore.getState().initAppListeners();
+    const id = 'workshop:1';
+    listeners.get('wallpaper://error')!({
+      payload: { monitorId: 'M1', wallpaperId: id, message: 'load failed' },
+    });
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: id },
+        currentItem: { wallpaperId: id },
+      },
+    });
+    listeners.get('wallpaper://loaded')!({ payload: { monitorId: 'M1', wallpaperId: 'other' } });
+    expect(useAppStore.getState().wallpaperErrors.M1.message).toBe('load failed');
+    listeners.get('wallpaper://loaded')!({ payload: { monitorId: 'M1', wallpaperId: id } });
+    expect(useAppStore.getState().wallpaperErrors).toEqual({});
+  });
   it("wallpaper://loaded clears only that display's error card", async () => {
     await useAppStore.getState().initAppListeners();
     listeners.get('wallpaper://error')!({

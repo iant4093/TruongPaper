@@ -147,6 +147,9 @@ pub struct MonitorRuntime {
     pub generation: u64,
     /// The last generation presented by the desktop renderer.
     pub presented_generation: u64,
+    /// Last photo discarded by Hide. A replacement can be queued before the next frame,
+    /// so even a coalesced change must sever the fade from the discarded generation.
+    pub last_hidden_photo: u64,
     /// Volume / mute / playback speed / audio sensitivity of the shown wallpaper.
     pub adjustments: UniversalAdjustments,
     /// `project.json` declares audio processing (drives the system-audio loopback worker).
@@ -168,6 +171,7 @@ impl Default for MonitorRuntime {
             active: ActiveRuntime::None,
             generation: 0,
             presented_generation: 0,
+            last_hidden_photo: 0,
             adjustments: UniversalAdjustments::default(),
             audio_reactive: false,
             monitor_volume: 1.0,
@@ -177,6 +181,19 @@ impl Default for MonitorRuntime {
 }
 
 impl MonitorRuntime {
+    pub fn photo_was_hidden(&self, generation: Option<u64>) -> bool {
+        generation.is_some_and(|g| g > 0 && g <= self.last_hidden_photo)
+    }
+
+    /// An explicitly cleared display or one with its own OS window does not follow a span.
+    /// An empty runtime created by Smart Pause before its first apply is still a follower.
+    pub fn independent(&self) -> bool {
+        matches!(
+            self.active,
+            ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+        ) || (self.generation != 0 && self.active == ActiveRuntime::None)
+    }
+
     /// `adjustments` with the volume scaled by the display volume (what is actually played).
     pub fn effective_adjustments(&self) -> UniversalAdjustments {
         let mut adjustments = self.adjustments;
@@ -190,6 +207,42 @@ impl MonitorRuntime {
     }
 }
 
+/// Per-display preferences outlive an attached display. The renderer and the bridge may
+/// discover a returning display in either order, so seed the first runtime from these.
+#[derive(Default)]
+struct DisplayControls {
+    global: bool,
+    paused: HashMap<String, bool>,
+    volumes: HashMap<String, f32>,
+}
+
+impl DisplayControls {
+    fn paused(&self, id: &str) -> bool {
+        self.paused.get(id).copied().unwrap_or(self.global)
+    }
+
+    fn volume(&self, id: &str) -> f32 {
+        self.volumes.get(id).copied().unwrap_or(1.0)
+    }
+
+    fn runtime(&self, id: &str) -> MonitorRuntime {
+        MonitorRuntime {
+            user_paused: self.paused(id),
+            monitor_volume: self.volume(id),
+            ..MonitorRuntime::default()
+        }
+    }
+}
+
+#[derive(Default)]
+struct BatteryPhoto {
+    path: Option<PathBuf>,
+    generation: u64,
+    /// Real runtime generation covered by a successfully presented still on each display.
+    covered: HashMap<String, u64>,
+    failed: bool,
+}
+
 #[derive(Default)]
 pub struct WallpaperHost {
     active_vfs: RwLock<Option<(String, Arc<WeVirtualFileSystem>)>>,
@@ -197,8 +250,8 @@ pub struct WallpaperHost {
     /// streams from its own wallpaper folder on mixed multi-monitor setups.
     webview_vfs: RwLock<HashMap<String, (String, Arc<WeVirtualFileSystem>)>>,
     monitors: Mutex<HashMap<String, MonitorRuntime>>,
-    /// Pause requested for all monitors (`playback_set_paused` without `monitorId`).
-    global_paused: Mutex<bool>,
+    controls: Mutex<DisplayControls>,
+    battery_photo: Mutex<BatteryPhoto>,
     /// Set by `desktop_host` once at least one desktop surface renders.
     live_renderer: AtomicBool,
     next_generation: AtomicU64,
@@ -336,20 +389,41 @@ impl WallpaperHost {
         self.overlay_prefs.lock().clone()
     }
 
-    /// Called by the renderer each loop: the span source monitor while span mode is active.
+    /// Test setup and an explicit span selection.
+    #[cfg(test)]
     pub fn set_span_source(&self, source: Option<String>) {
         *self.span_source.lock() = source;
     }
 
+    pub fn span_source_id(&self) -> Option<String> {
+        self.span_source.lock().clone()
+    }
+
+    /// Keep the last explicit source while it participates. A stale renderer snapshot
+    /// must not undo an assignment that just moved the span to another display.
+    pub fn sync_span_source(&self, previous: Option<&str>, source: Option<&str>) {
+        if previous == source {
+            return;
+        }
+        let mut current = self.span_source.lock();
+        if current.as_deref() == previous {
+            *current = source.map(str::to_owned);
+            drop(current);
+            self.bump();
+        }
+    }
+
     /// The monitor an apply for `target` should be recorded on (see [`span_route`]).
     pub fn route_apply(&self, target: &str, incoming_is_gpu: bool) -> String {
-        let source = self.span_source.lock().clone();
-        let native = self.monitors.lock().get(target).is_some_and(|rt| {
-            matches!(
-                rt.active,
-                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-            )
-        });
+        let source = self.span_source_id();
+        let monitors = self.monitors.lock();
+        let native = monitors
+            .get(target)
+            .is_some_and(MonitorRuntime::independent)
+            || source
+                .as_ref()
+                .and_then(|id| monitors.get(id))
+                .is_some_and(MonitorRuntime::independent);
         span_route(source.as_deref(), target, native, incoming_is_gpu)
             .unwrap_or_else(|| target.to_string())
     }
@@ -460,12 +534,6 @@ impl WallpaperHost {
         audio_reactive: bool,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> (ActiveRuntime, u64) {
-        let gpu = matches!(
-            active,
-            ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_)
-        );
-        let routed = self.route_apply(monitor_id, gpu);
-        let monitor_id = routed.as_str();
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
             // The image is stored before the new generation becomes visible to the render thread.
@@ -483,14 +551,23 @@ impl WallpaperHost {
                 process.stop();
             }
         }
-        let global = *self.global_paused.lock();
         let mut monitors = self.monitors.lock();
         let rt = monitors
             .entry(monitor_id.to_string())
-            .or_insert_with(|| MonitorRuntime {
-                user_paused: global,
-                ..MonitorRuntime::default()
-            });
+            .or_insert_with(|| self.controls.lock().runtime(monitor_id));
+        // A web/video/program or a display explicitly showing the system background was
+        // independent of the span. Its first GPU frame must be drawn on this display too.
+        if rt.independent()
+            && matches!(
+                active,
+                ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_)
+            )
+        {
+            let mut source = self.span_source.lock();
+            if source.is_some() {
+                *source = Some(monitor_id.to_owned());
+            }
+        }
         rt.generation = generation;
         rt.adjustments = adjustments;
         rt.audio_reactive = audio_reactive;
@@ -552,10 +629,96 @@ impl WallpaperHost {
         out
     }
 
+    /// Preserve the path in the host for the replacement command's race check. The renderer
+    /// hides that generation immediately, including an image still decoding in the worker.
+    pub fn invalidate_photo(&self, path: &Path) {
+        for rt in self.monitors.lock().values_mut() {
+            if matches!(&rt.active, ActiveRuntime::Photo { path: Some(p) } if p == path) {
+                rt.last_hidden_photo = rt.generation;
+            }
+        }
+        let mut photo = self.battery_photo.lock();
+        if photo.path.as_deref() == Some(path) {
+            *photo = BatteryPhoto::default();
+        }
+        drop(photo);
+        self.bump();
+    }
+
+    /// A temporary still never changes a user's source, assignment, settings or open webview.
+    /// Distinct generations keep a late decode from covering a newer wallpaper.
+    pub fn set_battery_photo(&self, path: Option<PathBuf>) {
+        let mut photo = self.battery_photo.lock();
+        if photo.path == path {
+            return;
+        }
+        *photo = BatteryPhoto {
+            path,
+            generation: self.next_generation.fetch_add(1, Ordering::AcqRel) + 1,
+            ..BatteryPhoto::default()
+        };
+        drop(photo);
+        self.bump();
+    }
+
+    /// Overlay only the renderer's copy. The webview bridge still sees the original player.
+    pub fn substitute_battery_photo(&self, runtime: &mut MonitorRuntime) -> bool {
+        if runtime.policy != MonitorPlaybackPolicy::PausedBattery
+            || !matches!(
+                runtime.active,
+                ActiveRuntime::Webview { .. } | ActiveRuntime::Scene(_)
+            )
+        {
+            return false;
+        }
+        let photo = self.battery_photo.lock();
+        let Some(path) = photo.path.as_ref().filter(|_| !photo.failed) else {
+            return false;
+        };
+        runtime.active = ActiveRuntime::Photo {
+            path: Some(path.clone()),
+        };
+        runtime.wallpaper_id = None;
+        runtime.generation = photo.generation;
+        runtime.presented_generation = 0;
+        runtime.uniforms = CompositorUniforms::default();
+        runtime.adjustments = UniversalAdjustments::default();
+        true
+    }
+
+    pub fn battery_photo_presented(&self, id: &str, generation: u64, original: u64) {
+        let mut photo = self.battery_photo.lock();
+        if photo.generation == generation
+            && photo.covered.insert(id.to_owned(), original) != Some(original)
+        {
+            drop(photo);
+            self.bump();
+        }
+    }
+
+    pub fn battery_photo_failed(&self, generation: u64) {
+        let mut photo = self.battery_photo.lock();
+        if photo.generation == generation && !photo.failed {
+            photo.failed = true;
+            photo.covered.clear();
+            drop(photo);
+            self.bump();
+        }
+    }
+
+    pub fn battery_photo_visible(&self, id: &str, rt: &MonitorRuntime) -> bool {
+        rt.policy == MonitorPlaybackPolicy::PausedBattery
+            && self.battery_photo.lock().covered.get(id) == Some(&rt.generation)
+    }
+
     /// Drops runtime state (and pending photos) of monitors not in `connected`, so an unplugged
     /// display no longer counts towards `audio_demand` or other aggregate queries.
     pub fn retain_monitors(&self, connected: &[String]) {
         self.monitors.lock().retain(|id, _| connected.contains(id));
+        self.battery_photo
+            .lock()
+            .covered
+            .retain(|id, _| connected.contains(id));
         #[cfg(target_os = "windows")]
         {
             // An unplugged display's Application wallpaper would keep running unseen (or sit
@@ -626,9 +789,21 @@ impl WallpaperHost {
     /// Whether any playing monitor shows an audio-reactive scene or Web wallpaper, and the
     /// audio sensitivity of the first such monitor.
     pub fn audio_demand(&self) -> Option<f32> {
-        self.monitors_snapshot()
-            .into_iter()
-            .find(|(_, rt)| rt.should_render() && rt.audio_reactive && rt.active.consumes_audio())
+        let monitors = self.monitors_snapshot();
+        let source = self.span_source_id();
+        let span_playing = monitors
+            .iter()
+            .any(|(_, rt)| !rt.independent() && rt.should_render());
+        monitors
+            .iter()
+            .find(|(id, rt)| {
+                let playing = if source.is_some() && !rt.independent() {
+                    source.as_ref() == Some(id) && span_playing
+                } else {
+                    rt.should_render()
+                };
+                playing && rt.audio_reactive && rt.active.consumes_audio()
+            })
             .map(|(_, rt)| rt.adjustments.audio_sensitivity)
     }
 
@@ -666,7 +841,11 @@ impl WallpaperHost {
                 let mut props: serde_json::Map<String, serde_json::Value> =
                     serde_json::from_str(&desc.user_properties_json).unwrap_or_default();
                 for (k, v) in changed {
-                    props.insert(k.clone(), v.clone());
+                    if v.is_null() || v.get("value").is_some_and(serde_json::Value::is_null) {
+                        props.remove(k);
+                    } else {
+                        props.insert(k.clone(), v.clone());
+                    }
                 }
                 desc.user_properties_json = serde_json::Value::Object(props).to_string();
             }
@@ -793,17 +972,11 @@ impl WallpaperHost {
         wallpaper_id: Option<String>,
         uniforms: CompositorUniforms,
     ) {
-        let routed = self.route_apply(monitor_id, true);
-        let monitor_id = routed.as_str();
-        let global = *self.global_paused.lock();
         {
             let mut monitors = self.monitors.lock();
             let rt = monitors
                 .entry(monitor_id.to_string())
-                .or_insert_with(|| MonitorRuntime {
-                    user_paused: global,
-                    ..MonitorRuntime::default()
-                });
+                .or_insert_with(|| self.controls.lock().runtime(monitor_id));
             rt.source = source;
             rt.wallpaper_id = wallpaper_id;
             rt.uniforms = uniforms;
@@ -840,12 +1013,18 @@ impl WallpaperHost {
     pub fn set_user_paused(&self, monitor_id: Option<&str>, paused: bool) {
         {
             let mut monitors = self.monitors.lock();
+            let mut controls = self.controls.lock();
             match monitor_id {
                 Some(id) => {
-                    monitors.entry(id.to_string()).or_default().user_paused = paused;
+                    controls.paused.insert(id.to_string(), paused);
+                    monitors
+                        .entry(id.to_string())
+                        .or_insert_with(|| controls.runtime(id))
+                        .user_paused = paused;
                 }
                 None => {
-                    *self.global_paused.lock() = paused;
+                    controls.global = paused;
+                    controls.paused.clear();
                     for rt in monitors.values_mut() {
                         rt.user_paused = paused;
                     }
@@ -857,15 +1036,15 @@ impl WallpaperHost {
 
     /// Sets the per-display volume (`0..=1`, callers validate).
     pub fn set_monitor_volume(&self, monitor_id: &str, volume: f32) {
-        let global = *self.global_paused.lock();
-        self.monitors
-            .lock()
-            .entry(monitor_id.to_string())
-            .or_insert_with(|| MonitorRuntime {
-                user_paused: global,
-                ..MonitorRuntime::default()
-            })
-            .monitor_volume = volume;
+        {
+            let mut monitors = self.monitors.lock();
+            let mut controls = self.controls.lock();
+            controls.volumes.insert(monitor_id.to_string(), volume);
+            monitors
+                .entry(monitor_id.to_string())
+                .or_insert_with(|| controls.runtime(monitor_id))
+                .monitor_volume = volume;
+        }
         self.bump();
     }
 
@@ -878,10 +1057,7 @@ impl WallpaperHost {
     }
 
     pub fn monitor_volume(&self, monitor_id: &str) -> f32 {
-        self.monitors
-            .lock()
-            .get(monitor_id)
-            .map_or(1.0, |rt| rt.monitor_volume)
+        self.controls.lock().volume(monitor_id)
     }
 
     /// Adjustments to play on every monitor showing a Web / Video wallpaper: the same wallpaper
@@ -923,15 +1099,14 @@ impl WallpaperHost {
 
     pub fn set_policy(&self, monitor_id: &str, policy: MonitorPlaybackPolicy) {
         // A display seen for the first time here must still honor "pause all".
-        let global = *self.global_paused.lock();
         self.monitors
             .lock()
             .entry(monitor_id.to_string())
-            .or_insert_with(|| MonitorRuntime {
-                user_paused: global,
-                ..MonitorRuntime::default()
-            })
+            .or_insert_with(|| self.controls.lock().runtime(monitor_id))
             .policy = policy;
+        if policy != MonitorPlaybackPolicy::PausedBattery {
+            self.battery_photo.lock().covered.remove(monitor_id);
+        }
         self.bump();
     }
 
@@ -940,10 +1115,7 @@ impl WallpaperHost {
     }
 
     pub fn user_paused(&self, monitor_id: &str) -> bool {
-        self.monitors
-            .lock()
-            .get(monitor_id)
-            .map_or_else(|| *self.global_paused.lock(), |rt| rt.user_paused)
+        self.controls.lock().paused(monitor_id)
     }
 
     /// [`MonitorRuntime::should_render`] for `monitor_id`; a monitor without runtime state yet
@@ -951,7 +1123,7 @@ impl WallpaperHost {
     pub fn monitor_should_render(&self, monitor_id: &str) -> bool {
         match self.monitors.lock().get(monitor_id) {
             Some(rt) => rt.should_render(),
-            None => !*self.global_paused.lock(),
+            None => !self.controls.lock().paused(monitor_id),
         }
     }
 
@@ -1119,15 +1291,150 @@ mod tests {
     }
 
     #[test]
-    fn apply_on_a_secondary_display_lands_on_the_span_source() {
+    fn resolve_once_before_assigning_both_metadata_and_runtime() {
         let host = WallpaperHost::new();
         host.set_span_source(Some("A".into()));
-        let generation = host.set_photo("B", PathBuf::from("/tmp/p.jpg"), None);
+        let target = host.route_apply("B", true);
+        assert_eq!(target, "A");
+        let generation = host.set_photo(&target, PathBuf::from("/tmp/p.jpg"), None);
         assert!(host.monitor("B").is_none());
         assert_eq!(host.monitor("A").unwrap().generation, generation);
-        host.set_span_source(None);
-        host.set_photo("B", PathBuf::from("/tmp/p.jpg"), None);
-        assert!(host.monitor("B").is_some());
+        let target = host.route_apply("B", false);
+        host.set_source(
+            &target,
+            WallpaperSource::Workshop {
+                wallpaper_id: "v".into(),
+            },
+            Some("v".into()),
+            Default::default(),
+        );
+        host.set_runtime(
+            &target,
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Video,
+                label: "v".into(),
+                preview_path: None,
+            },
+            Default::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("B").unwrap().wallpaper_id.as_deref(),
+            Some("v")
+        );
+        assert_eq!(host.monitor("A").unwrap().wallpaper_id, None);
+        let target = host.route_apply("B", true);
+        assert_eq!(target, "B");
+        host.set_runtime(&target, scene(), Default::default(), false);
+        assert_eq!(host.span_source_id().as_deref(), Some("B"));
+        assert_eq!(host.route_apply("A", true), "B");
+        host.set_runtime("A", ActiveRuntime::None, Default::default(), false);
+        assert_eq!(host.route_apply("A", true), "A");
+    }
+
+    #[test]
+    fn span_audio_follows_visible_displays_and_ignores_inactive_scenes() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_runtime(
+            "A",
+            scene(),
+            UniversalAdjustments {
+                audio_sensitivity: 0.7,
+                ..Default::default()
+            },
+            true,
+        );
+        host.set_runtime(
+            "B",
+            scene(),
+            UniversalAdjustments {
+                audio_sensitivity: 2.5,
+                ..Default::default()
+            },
+            true,
+        );
+        host.set_user_paused(Some("A"), true);
+        assert_eq!(host.audio_demand(), Some(0.7));
+        host.set_user_paused(Some("B"), true);
+        assert_eq!(host.audio_demand(), None);
+        host.set_user_paused(Some("B"), false);
+        host.set_photo("A", "still.jpg".into(), None);
+        assert_eq!(host.audio_demand(), None);
+        host.sync_span_source(Some("A"), None);
+        assert_eq!(host.audio_demand(), Some(2.5));
+    }
+
+    #[test]
+    fn reconnect_preserves_display_controls_before_policy_or_apply() {
+        let host = WallpaperHost::new();
+        host.set_user_paused(Some("B"), true);
+        host.set_monitor_volume("B", 0.0);
+        host.retain_monitors(&["A".into()]);
+        assert!(host.monitor("B").is_none());
+        assert!(!host.monitor_should_render("B"));
+        host.set_policy("B", MonitorPlaybackPolicy::Playing);
+        let rt = host.monitor("B").unwrap();
+        assert!(rt.user_paused);
+        assert_eq!(rt.monitor_volume, 0.0);
+        host.set_user_paused(None, true);
+        host.set_user_paused(Some("B"), false);
+        host.retain_monitors(&["A".into()]);
+        host.set_runtime("B", scene(), Default::default(), false);
+        assert!(host.monitor_should_render("B"));
+        assert!(!host.monitor_should_render("A"));
+        assert_eq!(host.monitor("B").unwrap().monitor_volume, 0.0);
+        host.retain_monitors(&[]);
+        host.set_user_paused(None, true);
+        assert!(!host.monitor_should_render("B"));
+    }
+
+    #[test]
+    fn hidden_photo_cuts_both_a_coalesced_replacement_and_a_temporary_still() {
+        let host = WallpaperHost::new();
+        let path = PathBuf::from("hidden.jpg");
+        let generation = host.set_photo("A", path.clone(), None);
+        host.set_photo("B", "other.jpg".into(), None);
+        host.set_runtime("C", scene(), Default::default(), false);
+        host.set_policy("C", MonitorPlaybackPolicy::PausedBattery);
+        host.set_battery_photo(Some(path.clone()));
+        host.invalidate_photo(&path);
+        assert!(host
+            .monitor("A")
+            .unwrap()
+            .photo_was_hidden(Some(generation)));
+        assert!(!host
+            .monitor("B")
+            .unwrap()
+            .photo_was_hidden(Some(generation)));
+        assert!(!host.substitute_battery_photo(&mut host.monitor("C").unwrap()));
+        let replacement = host.set_photo("A", "new.jpg".into(), None);
+        let rt = host.monitor("A").unwrap();
+        assert!(rt.photo_was_hidden(Some(generation)));
+        assert!(!rt.photo_was_hidden(Some(replacement)));
+    }
+
+    #[test]
+    fn temporary_battery_still_preserves_real_source_and_rejects_stale_decodes() {
+        let host = WallpaperHost::new();
+        host.set_runtime("A", scene(), Default::default(), false);
+        host.set_policy("A", MonitorPlaybackPolicy::PausedBattery);
+        let mut copy = host.monitor("A").unwrap();
+        let original = copy.generation;
+        assert!(!host.substitute_battery_photo(&mut copy));
+        host.set_battery_photo(Some("still.jpg".into()));
+        assert!(host.substitute_battery_photo(&mut copy));
+        let actual = host.monitor("A").unwrap();
+        assert!(matches!(actual.active, ActiveRuntime::Scene(_)));
+        assert!(!host.battery_photo_visible("A", &actual));
+        host.battery_photo_presented("A", copy.generation, original);
+        assert!(host.battery_photo_visible("A", &actual));
+        host.set_runtime("A", scene(), Default::default(), false);
+        assert!(!host.battery_photo_visible("A", &host.monitor("A").unwrap()));
+        host.set_battery_photo(None);
+        host.battery_photo_presented("A", copy.generation, original);
+        assert!(!host.battery_photo_visible("A", &actual));
+        assert!(!host.substitute_battery_photo(&mut host.monitor("A").unwrap()));
     }
 
     #[test]

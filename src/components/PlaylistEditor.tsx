@@ -4,7 +4,7 @@ import { Check } from 'lucide-react';
 import {
   ROTATION_INTERVALS,
   TRANSITION_LABEL,
-  WALLPAPER_TYPE_LABEL,
+  wallpaperTypeLabel,
   wallpaperPreviewSrc,
 } from '../lib/paperFormat';
 import { useAppStore } from '../store/useAppStore';
@@ -34,7 +34,11 @@ export const PlaylistEditor: React.FC<{
   const wallpapers = useAppStore((s) => s.wallpapers);
   const approveApplication = useAppStore((s) => s.approveApplication);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
-  const workshopItems = useMemo(() => wallpapers.filter((w) => w.type !== 'photo'), [wallpapers]);
+  const workshopItems = useMemo(
+    () =>
+      wallpapers.filter((w) => w.type !== 'photo' && wallpaperTypeLabel(w.type) !== 'Unsupported'),
+    [wallpapers],
+  );
   const chosen = new Set(
     draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
   );
@@ -244,7 +248,7 @@ const PlaylistPick = React.memo<{
       </span>
       <span className="playlist-pick-title">{w.title}</span>
       <span className="playlist-pick-kind">
-        {WALLPAPER_TYPE_LABEL[w.type]}
+        {wallpaperTypeLabel(w.type)}
         {program && ' · runs a program'}
       </span>
     </button>

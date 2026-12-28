@@ -449,7 +449,7 @@ export const SettingsView: React.FC = () => {
         />
         <div style={{ fontSize: 13, margin: '14px 0 2px' }}>Picture quality</div>
         <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>
-          Lower it if wallpapers stutter.
+          Sets the render resolution for scenes. Lower it if a scene stutters.
         </div>
         <SegmentedControl
           value={settings.qualityPreset}
@@ -485,6 +485,12 @@ export const SettingsView: React.FC = () => {
           options={BATTERY_OPTIONS}
           onChange={(next) => void updateSettings({ batteryPolicy: next })}
         />
+        {settings.batteryPolicy === 'switch_to_photo' && (
+          <div className="view-subtitle">
+            Shows a cached photo until power returns. Program wallpapers and displays without an
+            available photo freeze instead.
+          </div>
+        )}
       </div>
 
       {/Win/.test(navigator.platform) && (

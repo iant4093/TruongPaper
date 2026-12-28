@@ -130,6 +130,23 @@ it('previews a result and downloads only after the explicit button', async () =>
   });
   expect(useAppStore.getState().authModalOpen).toBe(true);
 });
+it('offers both download methods immediately after removing a completed item', async () => {
+  const wallpaperId = `workshop:${item.workshopId}`;
+  invokeMock.mockImplementation(async () => ({}));
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    downloadsById: { [item.workshopId]: { ...item, state: 'completed', progressPercent: 100 } },
+    wallpapers: [{ ...item, wallpaperId } as never],
+  });
+  render(<WorkshopPreviewModal />);
+  expect(screen.getByText('Added to your library')).toBeTruthy();
+  await act(async () => {
+    await useAppStore.getState().deleteWallpaper(wallpaperId);
+  });
+  expect(screen.getByRole('button', { name: 'Download with Steam' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Download via GGNetwork' })).toBeTruthy();
+});
+
 it('keeps a GGNetwork availability error in the preview', async () => {
   useAppStore.setState({ inspectedWorkshop: item });
   invokeMock.mockImplementation(async (cmd: string) => {

@@ -153,7 +153,7 @@ impl PhotoFilter {
 }
 
 /// One entry in the shuffled local `photo_deck` table returned by `GET /v1/photos`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeckPhotoEntry {
     pub id: String,
     pub album_slug: String,

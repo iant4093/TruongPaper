@@ -128,6 +128,13 @@ export const WALLPAPER_TYPE_LABEL: Record<WallpaperType, string> = {
   application: 'Application',
 };
 
+// Older versions could import unsupported project types. They must stay removable.
+export function wallpaperTypeLabel(type: string): string {
+  return Object.hasOwn(WALLPAPER_TYPE_LABEL, type)
+    ? WALLPAPER_TYPE_LABEL[type as WallpaperType]
+    : 'Unsupported';
+}
+
 /** Wallpaper Engine Workshop items carry their type as a tag ("Scene", "Video", "Web", "Application"). */
 export function workshopTypeFromTags(tags: string[]): string {
   const known = ['Scene', 'Video', 'Web', 'Application'];

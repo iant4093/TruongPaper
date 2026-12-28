@@ -87,6 +87,7 @@
     "allow-wallpaper-approve-application",
     "allow-playlist-list",
     "allow-playlist-save",
+    "allow-playlist-import",
     "allow-playlist-delete",
     "allow-settings-get",
     "allow-settings-update",

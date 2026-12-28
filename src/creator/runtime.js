@@ -10,13 +10,19 @@ const mix = (a, b, t) => a + (b - a) * t;
 // would turn a 60 fps project into 48 fps on a 144 Hz display.
 export function createFrameClock() {
   let previous,
+    previousPlayTime,
     due = 0;
-  return (now, fps, immediate = false) => {
+  return (now, fps, immediate = false, playTime = now) => {
     const interval = 1000 / Math.max(1, fps);
     const reset = immediate || previous === undefined || now < previous;
     if (!reset && now + 0.5 < due) return null;
-    const dt = previous === undefined ? 0 : bound(now - previous, 0, 150);
+    // Clamp long sleeps in real time. At 3×, a regular 15 fps frame already
+    // spans 200 ms of animation time and should advance the full distance.
+    const realDelta = previous === undefined ? 0 : now - previous;
+    const step = realDelta > 0 ? Math.max(0, playTime - previousPlayTime) : 0;
+    const dt = realDelta > 150 ? (step / realDelta) * 150 : step;
     previous = now;
+    previousPlayTime = playTime;
     due = (reset || now - due >= interval ? now : due) + interval;
     return dt;
   };
@@ -324,8 +330,8 @@ export function animated(project) {
   );
 }
 
-export function createPainter(canvas, options = {}) {
-  const ctx = canvas.getContext('2d', { alpha: false });
+export function createPainter(surface, options = {}) {
+  const context = surface.getContext('2d', { alpha: false });
   const elements = new Map();
   let buffer;
   function release(el) {
@@ -362,6 +368,10 @@ export function createPainter(canvas, options = {}) {
     return el;
   }
   function draw(project, ms, state = {}) {
+    // A thumbnail can reuse decoded media without changing the visible
+    // canvas, playing/seeking videos, or dropping the current media cache.
+    const canvas = state.output ?? surface;
+    const ctx = state.output ? canvas.getContext('2d', { alpha: false }) : context;
     const t = ms / 1000;
     const time = loopTime(ms, project.duration);
     const scale = state.cover
@@ -460,8 +470,13 @@ export function createPainter(canvas, options = {}) {
       } else paintContent(ctx, l, w, h, t, el);
       ctx.restore();
     }
+    if (state.output) return;
     for (const [key, el] of elements)
       if (!used.has(key)) {
+        if (state.preserveMedia && project.layers.some((l) => l.asset === key)) {
+          if (el.tagName === 'VIDEO' && !el.paused) el.pause();
+          continue;
+        }
         release(el);
         elements.delete(key);
       }
@@ -488,9 +503,14 @@ export function installPlayer(canvas, original) {
   let pointer = { x: 0, y: 0 },
     audio = spectrum([]);
   const painter = createPainter(canvas, { redraw: refresh });
-  function tick(now) {
+  function tick(playTime) {
     frame = 0;
-    const dt = clock(now, Math.min(scene.fps, window.__truongpaper_fps_limit || 60), immediate);
+    const dt = clock(
+      window.__truongpaper_frame_time ?? playTime,
+      Math.min(scene.fps, window.__truongpaper_fps_limit || 60),
+      immediate,
+      playTime,
+    );
     if (dt !== null) {
       if (running) elapsed += dt;
       immediate = false;
@@ -520,6 +540,10 @@ export function installPlayer(canvas, original) {
     refresh();
   }
   window.wallpaperPropertyListener = {
+    applyGeneralProperties(settings) {
+      const fps = Number(settings?.fps);
+      if (Number.isFinite(fps) && fps > 0) window.__truongpaper_fps_limit = fps;
+    },
     applyUserProperties(payload) {
       for (const [name, entry] of Object.entries(payload)) props[name] = entry?.value;
       update();

@@ -207,6 +207,8 @@ struct MonitorSchedule {
     source: WallpaperSource,
     last_rotation: Instant,
     playlist_index: usize,
+    /// The ID at this position last time we planned, to detect an in-place playlist edit.
+    playlist_item: Option<PlaylistItem>,
     wake_pending: bool,
     restore_pending: bool,
 }
@@ -218,6 +220,8 @@ pub struct ManualNote {
     pub monitor_id: Option<String>,
     /// `monitor_apply_wallpaper` showed the playlist's first item.
     pub restart_playlist: bool,
+    /// The first playable item may be past a disconnected or unsupported project.
+    pub shown_item: Option<PlaylistItem>,
 }
 
 /// Per-monitor rotation state machine (pure; driven by [`spawn`]).
@@ -376,6 +380,7 @@ impl RotationScheduler {
                     source: m.source.clone(),
                     last_rotation: now,
                     playlist_index: saved_index.unwrap_or(first_index),
+                    playlist_item: None,
                     wake_pending: false,
                     restore_pending: false,
                 });
@@ -387,25 +392,64 @@ impl RotationScheduler {
                     None => m.source == WallpaperSource::PhotoApi,
                 })
                 .collect();
-            if s.source != m.source {
+            let changed = s.source != m.source;
+            let next_requested = forced.contains(&m.monitor_id);
+            if changed {
                 // Someone (monitor_apply_wallpaper) already showed the new source.
                 s.source = m.source.clone();
                 s.last_rotation = now;
                 s.playlist_index = first_index;
                 s.wake_pending = false;
-                if !s.restore_pending {
-                    continue;
-                }
             }
             if !notes.is_empty() {
                 s.last_rotation = now;
                 s.wake_pending = false;
-                if notes.iter().any(|n| n.restart_playlist) {
+                if let Some(last) = notes.iter().rev().find(|n| n.restart_playlist) {
                     s.playlist_index = first_index;
+                    if let (Some(playlist), Some(shown)) = (&m.playlist, &last.shown_item) {
+                        if let Some(index) = playlist.items.iter().position(|item| {
+                            item == shown && playlist_item_allowed(playlist.mode, item)
+                        }) {
+                            s.playlist_index = index;
+                        } else {
+                            // Saved again before the scheduler had seen the manual apply.
+                            s.restore_pending = true;
+                        }
+                    }
                 }
-                if !s.restore_pending {
-                    continue;
+            }
+            if !changed && notes.is_empty() {
+                if let (Some(playlist), Some(previous)) = (&m.playlist, &s.playlist_item) {
+                    let available = |item: &PlaylistItem| {
+                        item == previous && playlist_item_allowed(playlist.mode, item)
+                    };
+                    if !playlist.items.get(s.playlist_index).is_some_and(available) {
+                        if let Some(moved) = playlist.items.iter().position(available) {
+                            s.playlist_index = moved;
+                        } else {
+                            s.playlist_index = first_index;
+                            s.restore_pending = true;
+                        }
+                    }
                 }
+            }
+            // A single tick can consume both a successful Apply and a subsequent Next.
+            // Reset the position first, then honor the explicit advance exactly once.
+            if next_requested && !s.restore_pending {
+                s.last_rotation = now;
+                s.wake_pending = false;
+                if let Some(action) = rotation_action(s, m, false) {
+                    out.push(PlannedRotation {
+                        monitor_id: m.monitor_id.clone(),
+                        source: m.source.clone(),
+                        trigger: RotationTrigger::Manual,
+                        action,
+                    });
+                }
+                continue;
+            }
+            if (changed || !notes.is_empty()) && !s.restore_pending {
+                continue;
             }
             if woke && m.interval_secs > 0 {
                 s.wake_pending = true;
@@ -431,20 +475,6 @@ impl RotationScheduler {
                     trigger: RotationTrigger::AppLaunch,
                     action,
                 });
-                continue;
-            }
-            if forced.contains(&m.monitor_id) {
-                // User-requested "next": advance now, even while paused or set to "Never".
-                s.last_rotation = now;
-                s.wake_pending = false;
-                if let Some(action) = rotation_action(s, m, false) {
-                    out.push(PlannedRotation {
-                        monitor_id: m.monitor_id.clone(),
-                        source: m.source.clone(),
-                        trigger: RotationTrigger::Manual,
-                        action,
-                    });
-                }
                 continue;
             }
             if m.interval_secs == 0 {
@@ -497,7 +527,25 @@ impl RotationScheduler {
                 self.failures.remove(&retry.monitor_id);
                 continue;
             };
-            if m.source != retry.source || out.iter().any(|p| p.monitor_id == retry.monitor_id) {
+            let manually_changed = manual.iter().any(|n| {
+                n.monitor_id
+                    .as_ref()
+                    .map_or(m.source == WallpaperSource::PhotoApi, |id| {
+                        *id == m.monitor_id
+                    })
+            });
+            let timer_disabled = m.interval_secs == 0
+                && matches!(
+                    retry.trigger,
+                    RotationTrigger::Timer | RotationTrigger::DisplayWake
+                );
+            if m.source != retry.source
+                || out.iter().any(|p| p.monitor_id == retry.monitor_id)
+                || manually_changed
+                || forced.contains(&m.monitor_id)
+                || timer_disabled
+                || !action_is_current(&retry.action, m.playlist.as_ref())
+            {
                 self.failures.remove(&retry.monitor_id);
                 continue;
             }
@@ -514,9 +562,14 @@ impl RotationScheduler {
         let mut next: Option<Instant> = waiting.iter().map(|(_, due)| *due).min();
         self.retries = waiting;
         for m in monitors {
-            let Some(s) = self.monitors.get(&m.monitor_id) else {
+            let Some(s) = self.monitors.get_mut(&m.monitor_id) else {
                 continue;
             };
+            s.playlist_item = m
+                .playlist
+                .as_ref()
+                .and_then(|p| p.items.get(s.playlist_index))
+                .cloned();
             if let WallpaperSource::Playlist { playlist_id } = &m.source {
                 let current = (playlist_id.clone(), s.playlist_index);
                 if m.playlist.is_some() && self.positions.get(&m.monitor_id) != Some(&current) {
@@ -540,6 +593,21 @@ impl RotationScheduler {
         }
         self.next_wake = next;
         out
+    }
+}
+
+fn action_is_current(action: &RotationAction, playlist: Option<&Playlist>) -> bool {
+    match action {
+        RotationAction::ShowPlaylistItem {
+            playlist_id,
+            index,
+            item,
+        } => playlist.is_some_and(|p| {
+            p.playlist_id == *playlist_id
+                && p.items.get(*index) == Some(item)
+                && playlist_item_allowed(p.mode, item)
+        }),
+        _ => true,
     }
 }
 
@@ -632,24 +700,31 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
     notes.push(ManualNote {
         monitor_id: monitor_id.map(str::to_string),
         restart_playlist,
+        shown_item: None,
     });
     request_replan();
 }
 
-static FORCED_NEXT: parking_lot::Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
+static FORCED_NEXT: parking_lot::Mutex<Vec<(String, u64)>> = parking_lot::const_mutex(Vec::new());
 
 /// Advances the playlist of `monitor_id` on the next scheduler tick (global hotkey / tray Next).
 pub fn request_next(monitor_id: &str) {
+    let version = crate::commands::monitor::apply_version(monitor_id);
     let mut ids = FORCED_NEXT.lock();
     if ids.len() >= MAX_PENDING_MANUAL_NOTES {
         ids.remove(0);
     }
-    ids.push(monitor_id.to_string());
+    ids.push((monitor_id.to_string(), version));
     request_replan();
 }
 
 fn take_forced_next() -> Vec<String> {
-    std::mem::take(&mut *FORCED_NEXT.lock())
+    let requests = std::mem::take(&mut *FORCED_NEXT.lock());
+    requests
+        .into_iter()
+        .filter(|(id, version)| crate::commands::monitor::apply_version(id) == *version)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 fn take_manual_notes() -> Vec<ManualNote> {
@@ -706,6 +781,31 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn restore_mac_display_settings(app: &AppHandle, scheduler: &mut RotationScheduler) {
+    use tauri::Emitter;
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    match crate::sync_display_settings(app, &state) {
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!("could not migrate display settings: {err}");
+            return;
+        }
+        Ok(true) => {}
+    }
+    match crate::db::load_playlist_positions(&state.db.lock()) {
+        Ok(positions) => scheduler.restore_positions(positions),
+        Err(err) => tracing::warn!("cannot reload display positions: {err}"),
+    }
+    // The OS hotplug event may already have refreshed Studio with the old
+    // display IDs. Publish the newly resolved caption, pause and volume values.
+    let settings = state.settings.lock().clone();
+    let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, settings);
+    let _ = app.emit(crate::desktop_host::EVENT_MONITORS_CHANGED, ());
+}
+
 async fn run_loop(app: AppHandle, first_start: bool) {
     {
         if first_start {
@@ -732,6 +832,10 @@ async fn run_loop(app: AppHandle, first_start: bool) {
             if refresh_in == 0 {
                 let fresh: Vec<String> = live_monitors(&app).into_iter().map(|m| m.id).collect();
                 needed |= fresh != live;
+                #[cfg(target_os = "macos")]
+                if fresh.iter().any(|id| !live.contains(id)) {
+                    restore_mac_display_settings(&app, &mut scheduler);
+                }
                 live = fresh;
                 refresh_in = LIVE_MONITOR_REFRESH_TICKS;
             }
@@ -784,10 +888,30 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
         }
     };
     let suspended = crate::power::rendering_suspended();
-    let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
+    let mut monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
     });
-    for note in take_manual_notes() {
+    for monitor in &mut monitors {
+        if state.host.route_apply(&monitor.monitor_id, true) != monitor.monitor_id {
+            // Restore the physical state on reconnect, but only advance the span source.
+            monitor.interval_secs = 0;
+            monitor.renderable = false;
+        }
+    }
+    for mut note in take_manual_notes() {
+        if note.restart_playlist {
+            note.shown_item = note
+                .monitor_id
+                .as_ref()
+                .and_then(|id| state.host.monitor(id))
+                .filter(|rt| matches!(rt.source, WallpaperSource::Playlist { .. }))
+                .map(|rt| {
+                    rt.wallpaper_id
+                        .map_or(PlaylistItem::PhotoApiDraw, |wallpaper_id| {
+                            PlaylistItem::Workshop { wallpaper_id }
+                        })
+                });
+        }
         scheduler.note_manual(note);
     }
     for id in take_disconnected() {
@@ -888,7 +1012,8 @@ async fn execute(
         let Some(photo) = app.try_state::<PhotoServiceState>() else {
             return results;
         };
-        match tokio::time::timeout(PLAN_TIMEOUT, rotate_photo_next(app, &photo, None)).await {
+        match tokio::time::timeout(PLAN_TIMEOUT, rotate_photo_next(app, &photo, None, false)).await
+        {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 tracing::warn!("rotation scheduler: cloned photo rotation failed: {err}")
@@ -907,10 +1032,14 @@ async fn run_plan_with_timeout(
     clone_photos: bool,
 ) -> PlanOutcome {
     let id = plan.monitor_id.clone();
+    let version = crate::commands::monitor::apply_version(&id);
     let Some(guard) = lock_within(&id, LOCK_WAIT_TIMEOUT).await else {
         tracing::warn!("rotation scheduler: {id} stayed busy for {LOCK_WAIT_TIMEOUT:?}");
         return PLAN_FAILED;
     };
+    if crate::commands::monitor::apply_version(&id) != version {
+        return PlanOutcome::default();
+    }
     let (app, plan) = (app.clone(), plan.clone());
     let task = tokio::spawn(async move {
         let outcome = execute_plan(&app, plan, clone_photos).await;
@@ -963,33 +1092,6 @@ async fn wait_bounded<T>(
     }
 }
 
-/// `true` for a Workshop item whose wallpaper type cannot run on this OS.
-fn unsupported_here(conn: &rusqlite::Connection, item: &PlaylistItem) -> bool {
-    let PlaylistItem::Workshop { wallpaper_id } = item else {
-        return false;
-    };
-    crate::db::get_wallpaper(conn, wallpaper_id)
-        .ok()
-        .flatten()
-        .is_some_and(|row| {
-            !truongpaper_platform::is_wallpaper_type_supported_on_this_os(&row.wallpaper_type)
-        })
-}
-
-/// Whether the playlist still has an item its mode allows that runs on this OS.
-fn has_playable_item(conn: &rusqlite::Connection, playlist_id: &str) -> bool {
-    cached_playlists(conn).is_ok_and(|playlists| {
-        playlists
-            .iter()
-            .find(|p| p.playlist_id == playlist_id)
-            .is_some_and(|p| {
-                p.items
-                    .iter()
-                    .any(|i| playlist_item_allowed(p.mode, i) && !unsupported_here(conn, i))
-            })
-    })
-}
-
 /// Runs one rotation; the caller holds the monitor's apply lock.
 async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -> PlanOutcome {
     let (Some(state), Some(photo)) = (
@@ -1038,20 +1140,33 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         RotationAction::ShowPlaylistItem {
             playlist_id, item, ..
         } => {
-            // Items that cannot run here (Windows-only programs on Mac) are skipped, not
-            // retried: move on to the next item if the playlist has one that can.
-            let skip = {
-                let conn = state.db.lock();
-                unsupported_here(&conn, item).then(|| has_playable_item(&conn, playlist_id))
+            let Ok(playlist) = crate::db::get_playlist(&state.db.lock(), playlist_id) else {
+                return PLAN_FAILED;
             };
-            if let Some(move_on) = skip {
-                tracing::info!("rotation scheduler: {id} skips an item this OS cannot run");
-                if move_on {
-                    request_next(id);
-                }
+            if !action_is_current(&p.action, playlist.as_ref()) {
+                request_replan();
                 return PlanOutcome::default();
             }
-            show_playlist_item(app, state, photo, id, playlist_id, item, true).await
+            let Some(playlist) = playlist else {
+                return PlanOutcome::default();
+            };
+            // Skip a disconnected project or an item that cannot run on this OS.
+            // No SQLite lock is held while checking the linked directory.
+            match crate::commands::monitor::playlist_item_span(&state.db, item) {
+                Err(_) => return PLAN_FAILED,
+                Ok(None) => {
+                    if crate::commands::monitor::first_playable_item(&state.db, &playlist)
+                        .is_ok_and(|entry| entry.is_some())
+                    {
+                        request_next(id);
+                    }
+                    return PlanOutcome::default();
+                }
+                Ok(Some(_)) => {}
+            }
+            let draw_new = p.trigger != RotationTrigger::AppLaunch
+                || (state.host.monitor_should_render(id) && playlist.interval_seconds > 0);
+            show_playlist_item(app, state, photo, id, playlist_id, item, draw_new).await
         }
     };
     // A program wallpaper the user has not allowed is skipped, not retried.
@@ -1157,7 +1272,7 @@ mod tests {
     fn a_failed_rotation_is_planned_again_after_the_delay() {
         let t0 = Instant::now();
         let mut s = RotationScheduler::new(0);
-        let monitors = [retry_tick("m")];
+        let monitors = [photo_tick("m", 300)];
         assert_eq!(s.plan(t0, &monitors, 0, false).len(), 1, "launch restore");
         s.note_failed(photo_plan("m"), t0);
         assert_eq!(s.next_wake(), Some(t0 + RETRY_DELAY));
@@ -1190,6 +1305,90 @@ mod tests {
             .plan(t0 + RETRY_DELAY, std::slice::from_ref(&other), 0, false)
             .is_empty());
         assert!(s.retries.is_empty());
+    }
+
+    #[test]
+    fn manual_draw_and_disabled_timers_drop_only_their_stale_retries() {
+        let t0 = Instant::now();
+        let mut s = RotationScheduler::new(0);
+        let mut monitors = [
+            photo_tick("a", 300),
+            photo_tick("b", 300),
+            photo_tick("c", 300),
+        ];
+        s.plan(t0, &monitors, 0, false);
+        for id in ["a", "b", "c"] {
+            s.note_failed(photo_plan(id), t0);
+        }
+        s.note_manual(ManualNote {
+            monitor_id: Some("a".into()),
+            restart_playlist: false,
+            shown_item: None,
+        });
+        monitors[1].interval_secs = 0;
+        assert!(s.plan(secs(t0, 1), &monitors, 0, false).is_empty());
+        assert_eq!(
+            s.plan(t0 + RETRY_DELAY, &monitors, 0, false),
+            vec![photo_plan("c")]
+        );
+    }
+
+    #[test]
+    fn replacing_a_manual_playlist_item_restores_the_replacement_and_cancels_retries() {
+        let t0 = Instant::now();
+        let mut s = RotationScheduler::new(0);
+        let mut p = playlist(PlaylistMode::WorkshopOnly, vec![ws("old")]);
+        p.interval_seconds = 0;
+        s.plan(t0, &[playlist_tick("A", &p)], 0, false);
+        s.note_failed(
+            PlannedRotation {
+                monitor_id: "A".into(),
+                source: WallpaperSource::Playlist {
+                    playlist_id: p.playlist_id.clone(),
+                },
+                trigger: RotationTrigger::Manual,
+                action: RotationAction::ShowPlaylistItem {
+                    playlist_id: p.playlist_id.clone(),
+                    index: 0,
+                    item: ws("old"),
+                },
+            },
+            t0,
+        );
+        p.items = vec![ws("new")];
+        let replacement = s.plan(secs(t0, 1), &[playlist_tick("A", &p)], 0, false);
+        assert!(
+            matches!(&replacement[0].action, RotationAction::ShowPlaylistItem { index: 0, item, .. } if item == &ws("new"))
+        );
+        assert!(s
+            .plan(t0 + RETRY_DELAY, &[playlist_tick("A", &p)], 0, false)
+            .is_empty());
+        assert!(s
+            .plan(secs(t0, 3600), &[playlist_tick("A", &p)], 1, false)
+            .is_empty());
+    }
+
+    #[test]
+    fn next_on_the_apply_tick_advances_from_the_first_playable_item() {
+        let t0 = Instant::now();
+        let mut s = RotationScheduler::new(0);
+        s.plan(t0, &[photo_tick("A", 0)], 0, false);
+        let p = playlist(PlaylistMode::Mixed, vec![ws("missing"), ws("b"), ws("c")]);
+        s.note_manual(ManualNote {
+            monitor_id: Some("A".into()),
+            restart_playlist: true,
+            shown_item: Some(ws("b")),
+        });
+        s.note_force_next("A");
+        let advanced = s.plan(secs(t0, 1), &[playlist_tick("A", &p)], 0, false);
+        assert_eq!(advanced.len(), 1);
+        assert_eq!(advanced[0].trigger, RotationTrigger::Manual);
+        assert!(
+            matches!(&advanced[0].action, RotationAction::ShowPlaylistItem { index: 2, item, .. } if item == &ws("c"))
+        );
+        assert!(s
+            .plan(secs(t0, 2), &[playlist_tick("A", &p)], 0, false)
+            .is_empty());
     }
 
     fn ws(id: &str) -> PlaylistItem {
@@ -1436,6 +1635,7 @@ mod tests {
             scheduler.note_manual(ManualNote {
                 monitor_id: Some(id.into()),
                 restart_playlist: true,
+                shown_item: None,
             });
         }
         // The first photo arrived after a manual apply but before startup's initial plan.
@@ -1608,6 +1808,7 @@ mod tests {
         s.note_manual(ManualNote {
             monitor_id: None,
             restart_playlist: false,
+            shown_item: None,
         });
         assert!(s.plan(secs(t0, 50), &monitors, 0, false).is_empty());
         let plans = s.plan(secs(t0, 60), &monitors, 0, false);
@@ -1629,6 +1830,7 @@ mod tests {
         s.note_manual(ManualNote {
             monitor_id: Some("B".into()),
             restart_playlist: true,
+            shown_item: None,
         });
         s.plan(secs(t0, 110), &monitors, 0, false);
         assert_eq!(s.playlist_index("B"), Some(0));
@@ -1702,6 +1904,7 @@ mod tests {
         s.note_manual(ManualNote {
             monitor_id: Some("B".into()),
             restart_playlist: false,
+            shown_item: None,
         });
         s.plan(secs(t0, 30), &monitors, 0, true);
         // A is due at 60; B (manually rotated at 30) is mirrored and restarts too.

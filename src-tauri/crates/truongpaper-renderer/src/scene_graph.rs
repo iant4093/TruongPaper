@@ -835,7 +835,7 @@ impl SceneGraph {
         };
 
         let mut warnings = Vec::new();
-        let raw = match Value::parse(&text) {
+        let raw = match Value::parse(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
             Ok(v) => Some(v),
             Err(e) => {
                 let msg = format!("{scene_path}: raw JSON re-parse failed ({e}); using defaults");
@@ -1877,9 +1877,7 @@ impl SceneGraph {
             // Scripted effect constants (`constantshadervalues`): run so their `init`/`update`
             // side effects (shared state) happen, as in Wallpaper Engine.
             for (ei, effect) in obj.effects.iter().enumerate() {
-                // Effect `visible` scripts mostly drive the layer (`thisLayer.visible = ...`)
-                // from media events; their return value is the effect flag, applied by the
-                // renderer's plan, so only the side effects matter here.
+                // A script can both change thisLayer and return the effect's own visibility.
                 push(
                     &format!("effectvisible.{ei}"),
                     effect.visible.script(),
@@ -1939,6 +1937,20 @@ impl SceneGraph {
         };
         if prop_name.starts_with("effect.") {
             return self.apply_effect_constant_output(layer_key, prop_name, value);
+        }
+        if let Some(index) = prop_name.strip_prefix("effectvisible.") {
+            let Ok(index) = index.parse::<usize>() else {
+                return false;
+            };
+            let visible = match value.trim() {
+                "true" => true,
+                "false" => false,
+                raw => match raw.parse::<f32>() {
+                    Ok(n) if n.is_finite() => n != 0.0,
+                    _ => return false,
+                },
+            };
+            return self.set_effect_visible(layer_key, index, visible);
         }
         let Some(prop) = ScriptProperty::parse(prop_name) else {
             return false;
@@ -2178,7 +2190,13 @@ impl SceneGraph {
         {
             self.render_epoch += 1;
         }
-        self.user_props.extend(changed);
+        for (key, value) in changed {
+            if value.is_null() {
+                self.user_props.remove(&key);
+            } else {
+                self.user_props.insert(key, value);
+            }
+        }
         self.resolve_particle_overrides();
         let perspective = self.camera.projection.is_perspective();
         self.resolve_general(perspective);

@@ -77,7 +77,8 @@ pub const EVENT_WALLPAPER_LOADED: &str = "wallpaper://loaded";
 /// Span mode is on but this wallpaper cannot span (Web / Video / Application): it stays on its
 /// own display. `{ monitorId, wallpaperId, message }`; Span applies to photos and scenes.
 pub const EVENT_SPAN_UNSUPPORTED: &str = "wallpaper://span-unsupported";
-/// Displays were added, removed or changed size: the UI reloads its display list. No payload.
+/// Display geometry or the wallpaper shared by a span changed. Studio and the tray reload
+/// both the display list and the photos shown on each display. No payload.
 pub const EVENT_MONITORS_CHANGED: &str = "monitors://changed";
 /// First delay before the render thread retries after a setup failure / panic.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -448,6 +449,35 @@ fn scene_target_dimension(v: f32) -> u32 {
     v.clamp(1.0, MAX_SCENE_TARGET_DIMENSION).round() as u32
 }
 
+/// Vary GPU work without changing the logical screen coordinates seen by scripts.
+fn scene_quality_px(display: (u32, u32), preset: &str) -> (u32, u32) {
+    let factor = match preset {
+        "low" => 0.5,
+        "medium" => 0.75,
+        "ultra" => 1.25,
+        _ => 1.0,
+    };
+    let pixels = |n: u32| (n as f32 * factor).round().max(1.0) as u32;
+    (pixels(display.0), pixels(display.1))
+}
+
+fn bounded_scene_scale(scene: [f32; 2], target: (u32, u32), fit: u32, limit: u32) -> f32 {
+    let max_dim = MAX_SCENE_TARGET_DIMENSION.min(limit as f32);
+    let largest = scene[0].max(scene[1]);
+    let scale = scene_render_scale(scene, target, fit);
+    if largest.is_finite() && largest > 0.0 {
+        scale.min(max_dim / largest)
+    } else {
+        scale
+    }
+}
+
+struct RenderSize {
+    max_display: (u32, u32),
+    display_px: (u32, u32),
+    render_px: (u32, u32),
+}
+
 /// How an old and a new monitor layout differ (by monitor id).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GeometryDiff {
@@ -546,6 +576,143 @@ pub fn span_source_monitor(geoms: &[MonitorGeometry]) -> Option<&str> {
         .find(|g| g.logical.x.abs() < 0.5 && g.logical.y.abs() < 0.5)
         .or_else(|| geoms.first())
         .map(|g| g.id.as_str())
+}
+
+/// A display with its own native wallpaper or an explicit system background never
+/// borrows a span's metadata, preview, dimensions or playback policy.
+fn span_displays(
+    geoms: &[MonitorGeometry],
+    snapshot: &[(String, MonitorRuntime)],
+) -> Vec<MonitorGeometry> {
+    geoms
+        .iter()
+        .filter(|g| {
+            !snapshot
+                .iter()
+                .any(|(id, rt)| id == &g.id && rt.independent())
+        })
+        .cloned()
+        .collect()
+}
+
+fn span_source_for<'a>(geoms: &'a [MonitorGeometry], previous: Option<&str>) -> Option<&'a str> {
+    geoms
+        .iter()
+        .find(|g| Some(g.id.as_str()) == previous)
+        .map(|g| g.id.as_str())
+        .or_else(|| span_source_monitor(geoms))
+}
+
+/// A wallpaper change names its physical display. While spanning, the UI instead needs
+/// the leader's wallpaper on every follower, even after a follower restores its own item.
+#[derive(Default)]
+struct SpanStatus {
+    leader: Option<String>,
+    members: HashMap<String, (u64, Option<WallpaperSource>)>,
+}
+
+impl SpanStatus {
+    fn update(
+        &mut self,
+        displays: &[MonitorGeometry],
+        leader: Option<&str>,
+        snapshot: &[(String, MonitorRuntime)],
+    ) -> bool {
+        let Some(leader) = leader.filter(|_| displays.len() > 1) else {
+            return self.leader.take().is_some();
+        };
+        // An existing photo can join a playlist without changing its generation.
+        let item = |g: &MonitorGeometry| {
+            let rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &g.id)
+                .map(|(_, rt)| rt);
+            (rt.map_or(0, |r| r.generation), rt.map(|r| &r.source))
+        };
+        if self.leader.as_deref() == Some(leader)
+            && self.members.len() == displays.len()
+            && displays.iter().all(|g| {
+                self.members
+                    .get(&g.id)
+                    .is_some_and(|(generation, source)| (*generation, source.as_ref()) == item(g))
+            })
+        {
+            return false;
+        }
+        self.leader = Some(leader.to_owned());
+        self.members = displays
+            .iter()
+            .map(|g| {
+                let (generation, source) = item(g);
+                (g.id.clone(), (generation, source.cloned()))
+            })
+            .collect();
+        true
+    }
+}
+
+/// Advancing a shared scene and presenting this display's crop are independent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FramePlayback {
+    advance: bool,
+    present: bool,
+    volume: f32,
+}
+
+fn frame_playback(playing: bool, volume: f32, shared_volume: Option<f32>) -> FramePlayback {
+    FramePlayback {
+        advance: playing || shared_volume.is_some(),
+        present: playing,
+        volume: if playing {
+            volume
+        } else {
+            shared_volume.unwrap_or(0.0)
+        },
+    }
+}
+
+/// A fullscreen window can mask the battery policy on the display running a shared scene.
+/// Supply the still to that scene whenever a visible member of the span needs it. Actual
+/// presentation and audio remain governed by each display's own policy in the host.
+fn prepare_display_snapshot(
+    host: &WallpaperHost,
+    snapshot: &mut [(String, MonitorRuntime)],
+    span_source: Option<&str>,
+    spanned: impl Fn(&str) -> bool,
+) -> HashMap<String, u64> {
+    use truongpaper_platform::MonitorPlaybackPolicy::PausedBattery;
+    let shared_still = span_source.filter(|_| {
+        snapshot
+            .iter()
+            .any(|(id, rt)| rt.policy == PausedBattery && spanned(id))
+    });
+    let mut originals = HashMap::new();
+    for (id, rt) in snapshot {
+        if rt.photo_was_hidden(Some(rt.generation))
+            && matches!(rt.active, ActiveRuntime::Photo { .. })
+        {
+            rt.active = ActiveRuntime::Photo { path: None };
+        }
+        let original = rt.generation;
+        let policy = rt.policy;
+        if shared_still == Some(id.as_str()) {
+            rt.policy = PausedBattery;
+        }
+        if host.substitute_battery_photo(rt) {
+            originals.insert(id.clone(), original);
+        }
+        rt.policy = policy;
+    }
+    originals
+}
+
+/// A cached battery still can predate a later Hide. Once the prepared snapshot
+/// supplies a path for that exact generation, keep the decode and its texture.
+/// A different outgoing generation or a cleared photo must still be cut.
+fn should_cut_photo(rt: &MonitorRuntime, previous: Option<u64>) -> bool {
+    rt.photo_was_hidden(previous)
+        && (previous != Some(rt.generation)
+            || !matches!(rt.active, ActiveRuntime::Photo { path: Some(_) }))
 }
 
 /// `AppSettings::multi_monitor_mode == "span"`.
@@ -1724,13 +1891,87 @@ impl VideoFrameSource for WinVideoSource {
 struct EmbeddedVideo {
     path: String,
     source: Box<dyn VideoFrameSource>,
+    has_frame: bool,
+    first_poll: Option<Instant>,
+    paused: bool,
+    settings: VideoPlaybackSettings,
+}
+
+/// A paused activation still needs one decoded frame. An unsupported codec must not
+/// keep the renderer or its decoder polling indefinitely.
+const VIDEO_STILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl EmbeddedVideo {
+    fn new(
+        path: String,
+        mut source: Box<dyn VideoFrameSource>,
+        adj: &UniversalAdjustments,
+    ) -> Self {
+        let settings = VideoPlaybackSettings {
+            muted: true,
+            ..video_settings(adj)
+        };
+        source.apply_settings(settings);
+        source.set_paused(true);
+        Self {
+            path,
+            source,
+            has_frame: false,
+            first_poll: None,
+            paused: true,
+            settings,
+        }
+    }
+
+    fn configure(&mut self, paused: bool, mut settings: VideoPlaybackSettings) {
+        settings.muted |= paused;
+        if self.settings != settings {
+            self.settings = settings;
+            self.source.apply_settings(settings);
+        }
+        if self.paused != paused {
+            self.paused = paused;
+            self.source.set_paused(paused);
+        }
+    }
+
+    /// Returns true only while a still needs another decoder poll.
+    fn update(
+        &mut self,
+        visible: bool,
+        paused: bool,
+        mut settings: VideoPlaybackSettings,
+        now: Instant,
+        upload: impl FnOnce(&str, &truongpaper_renderer::VideoFrame) -> bool,
+    ) -> bool {
+        if !visible || !paused {
+            self.first_poll = None;
+        }
+        let waiting = visible
+            && paused
+            && !self.has_frame
+            && now.saturating_duration_since(*self.first_poll.get_or_insert(now))
+                < VIDEO_STILL_TIMEOUT;
+        settings.muted |= paused;
+        self.configure(!visible || (paused && !waiting), settings);
+        if self.paused {
+            return false;
+        }
+        if let Some(frame) = self.source.latest_frame() {
+            self.has_frame |= upload(&self.path, &frame);
+            self.source.recycle_frame(frame);
+            if paused && self.has_frame {
+                self.configure(true, settings);
+            }
+        }
+        waiting && !self.has_frame
+    }
 }
 
 /// Opens a platform decoder for every embedded MP4 `.tex` of the loaded scene.
 fn open_embedded_videos(
     renderer: &SceneRenderer,
-    vfs: &WeVirtualFileSystem,
-    desc: &SceneDescriptor,
+    files: &HashMap<String, PathBuf>,
     adj: &UniversalAdjustments,
 ) -> Vec<EmbeddedVideo> {
     let paths = renderer.embedded_video_paths();
@@ -1743,62 +1984,30 @@ fn open_embedded_videos(
     )]
     let mut out = Vec::new();
     for path in paths {
-        let extracted = vfs
-            .read_bytes(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| {
-                // The parsed payload borrows `b`, so the MP4 is written without another copy.
-                let tex = truongpaper_we_formats::parse_tex(&b).map_err(|e| e.to_string())?;
-                truongpaper_renderer::extract_embedded_tex_mp4(&tex, &desc.install_dir, &path)
-                    .map_err(|e| e.to_string())
-            });
-        let mp4 = match extracted {
-            Ok(Some(p)) => p,
-            Ok(None) => continue,
-            Err(err) => {
-                tracing::warn!("embedded video {path}: {err}");
-                continue;
-            }
+        let Some(mp4) = files.get(&path) else {
+            continue;
         };
         #[cfg(target_os = "macos")]
-        match truongpaper_platform::mac_video::MacVideoDecoder::open(&mp4) {
+        match truongpaper_platform::mac_video::MacVideoDecoder::open(mp4) {
             Ok(decoder) => {
-                let mut source = MacVideoSource {
+                let source = MacVideoSource {
                     decoder,
                     pool: Vec::new(),
                 };
-                // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
-                    muted: true,
-                    ..video_settings(adj)
-                });
-                source.set_paused(false);
-                out.push(EmbeddedVideo {
-                    path,
-                    source: Box::new(source),
-                });
+                out.push(EmbeddedVideo::new(path, Box::new(source), adj));
             }
             Err(err) => tracing::warn!("embedded video {}: {err}", mp4.display()),
         }
         // A file the installed codecs cannot decode (e.g. HEVC without the Store extension) is
         // reported and logged by the decoder thread; the texture keeps its placeholder.
         #[cfg(target_os = "windows")]
-        match truongpaper_platform::win_video::WinVideoDecoder::open(&mp4) {
+        match truongpaper_platform::win_video::WinVideoDecoder::open(mp4) {
             Ok(decoder) => {
-                let mut source = WinVideoSource {
+                let source = WinVideoSource {
                     decoder,
                     pool: Vec::new(),
                 };
-                // Muted until the render loop makes this monitor the scene's sound owner.
-                source.apply_settings(VideoPlaybackSettings {
-                    muted: true,
-                    ..video_settings(adj)
-                });
-                source.set_paused(false);
-                out.push(EmbeddedVideo {
-                    path,
-                    source: Box::new(source),
-                });
+                out.push(EmbeddedVideo::new(path, Box::new(source), adj));
             }
             Err(err) => tracing::warn!(
                 "embedded video {} stays on its placeholder: {err:#}",
@@ -1979,6 +2188,7 @@ struct SceneCpu {
     runtime: SceneRuntime,
     /// Textures decoded on the worker; the render thread only uploads them.
     textures: truongpaper_renderer::PredecodedTextures,
+    video_files: HashMap<String, PathBuf>,
 }
 
 /// Newest scene generation per monitor, shared with the load worker so a superseded job can
@@ -2075,11 +2285,12 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
                 return None;
             }
             let decode_started = std::time::Instant::now();
-            let textures = truongpaper_renderer::predecode_textures(
+            let (textures, video_files) = truongpaper_renderer::PredecodedTextures::for_wallpaper(
                 &vfs,
                 runtime.graph(),
                 is_current,
                 bc_textures,
+                &desc.install_dir,
             );
             tracing::debug!(
                 "scene {}: worker stage {:?} (texture decode {:?}, {} textures)",
@@ -2096,6 +2307,7 @@ fn run_scene_job(job: SceneJob, is_current: &(dyn Fn() -> bool + Sync)) -> Optio
                 vfs,
                 runtime,
                 textures,
+                video_files,
             })
         }
         Err(err) => Err(err.to_string()),
@@ -2225,7 +2437,7 @@ struct SceneState {
     /// Master volume the sound layers were last set to (`0` = stopped: muted or paused).
     sound_volume: Option<f32>,
     videos: Vec<EmbeddedVideo>,
-    video_settings: Option<VideoPlaybackSettings>,
+    video_settings: VideoPlaybackSettings,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
     speed: f32,
     rng: SoundRng,
@@ -2271,6 +2483,7 @@ impl SceneState {
             tracing::warn!("scene {}: property update: {err}", self.desc.scene_file);
             return;
         }
+        self.has_frame = false;
         self.flush_pending_reload(device, queue);
     }
 
@@ -2290,6 +2503,7 @@ impl SceneState {
         self.reload_pending = false;
         self.loaded_epoch = epoch;
         self.last_reload = Some(now);
+        self.has_frame = false;
         let warnings = self
             .renderer
             .reload(device, queue, &self.vfs, self.runtime.graph());
@@ -2330,8 +2544,13 @@ impl SceneState {
             }
         }
         self.sound_volume = None;
-        for v in &mut self.videos {
-            v.source.set_paused(paused);
+        if paused {
+            for v in &mut self.videos {
+                v.configure(true, self.video_settings);
+                if !v.has_frame && self.renderer.video_in_use(self.runtime.graph(), &v.path) {
+                    self.has_frame = false;
+                }
+            }
         }
         // No catch-up step after a pause.
         self.last_frame = Instant::now();
@@ -2353,7 +2572,6 @@ impl SceneState {
             sounds.stop_all();
         }
         self.sound_volume = None;
-        self.video_settings = None;
     }
 
     /// Applies volume / mute / speed changes to the sound layers and embedded videos.
@@ -2378,13 +2596,13 @@ impl SceneState {
         }
         self.speed = truongpaper_renderer::clamp_playback_speed(adj.playback_speed);
         let mut settings = video_settings(adj);
-        settings.muted |= !self.sound_owner;
-        if self.video_settings != Some(settings) {
-            self.video_settings = Some(settings);
+        settings.muted |= !self.sound_owner || self.paused;
+        if settings != self.video_settings && settings.is_effectively_muted() {
             for v in &mut self.videos {
-                v.source.apply_settings(settings);
+                v.configure(v.paused, settings);
             }
         }
+        self.video_settings = settings;
     }
 }
 
@@ -2688,6 +2906,7 @@ impl MonitorRenderer {
     /// What this display shows, for the other displays of a span to draw their crop of.
     fn span_source(&self) -> SpanSource {
         match &self.content {
+            Content::Scene(scene) if !scene.has_frame => SpanSource::Empty { failed: false },
             Content::Scene(scene) => SpanSource::Scene {
                 view: Arc::clone(&scene.sample_view),
                 view_id: scene.view_id,
@@ -2835,16 +3054,23 @@ impl MonitorRenderer {
         queue: &wgpu::Queue,
         host: &WallpaperHost,
         workers: (&PhotoWorker, &SceneLoadWorker),
-        (max_display, render_px): ((u32, u32), (u32, u32)),
+        RenderSize {
+            max_display,
+            display_px,
+            render_px,
+        }: RenderSize,
         rt: Option<&MonitorRuntime>,
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
+        let cut_photo = matches!(self.content, Content::Photo)
+            && rt.is_some_and(|r| should_cut_photo(r, self.generation))
+            && (self.awaiting_photo.is_some() || self.to.is_some() || self.from.is_some());
         // A scene sized for another display size (span turned on or off) loads again, once:
         // the old one keeps running while the new one loads.
         let resized = matches!(&self.content, Content::Scene(s) if s.render_px != render_px)
             && self.awaiting_photo != Some(generation);
-        if self.generation == Some(generation) && !resized {
+        if self.generation == Some(generation) && !resized && !cut_photo {
             return;
         }
         if let Some(ActiveRuntime::Webview {
@@ -2877,9 +3103,10 @@ impl MonitorRenderer {
                 // A Web/Video still is a real picture: fade from it instead of from black.
                 let was_preview = matches!(self.content, Content::WebviewPreview);
                 self.content = Content::Photo;
-                if !was_photo {
+                if !was_photo || path.is_none() || cut_photo {
                     self.from = None;
-                    if !was_preview {
+                    self.transition_started = None;
+                    if !was_preview || path.is_none() {
                         self.to = None;
                     }
                     self.compositor.invalidate_caches();
@@ -2887,9 +3114,9 @@ impl MonitorRenderer {
                 }
                 let pending = host.take_pending_photo(&self.monitor_id, generation);
                 let input = match (pending, path) {
-                    (Some(img), _) => Some(PhotoInput::Image(img)),
+                    (Some(img), Some(_)) => Some(PhotoInput::Image(img)),
                     (None, Some(path)) => Some(PhotoInput::Path(path)),
-                    (None, None) => None,
+                    (_, None) => None,
                 };
                 let Some(input) = input else {
                     return;
@@ -2930,7 +3157,7 @@ impl MonitorRenderer {
                 scene_worker.submit(SceneJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
-                    monitor_size: scene_monitor_size(render_px.0, render_px.1, self.scale_factor),
+                    monitor_size: scene_monitor_size(display_px.0, display_px.1, self.scale_factor),
                     desc,
                     bc_textures: device
                         .features()
@@ -3104,7 +3331,7 @@ impl MonitorRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         rt: Option<&MonitorRuntime>,
-        should_render: bool,
+        playback: FramePlayback,
         sound_owner: bool,
         transition_secs: f32,
         geoms: &[MonitorGeometry],
@@ -3114,6 +3341,7 @@ impl MonitorRenderer {
     ) -> bool {
         // Only an acquire in this pass may ask for a retry (a suspended monitor skips it).
         self.stalled = false;
+        let should_render = playback.present;
         // WindowServer can discard a drawable while hidden/asleep. Static photos must
         // repaint once on resume even though their compositor settings did not change.
         if should_render && !self.was_rendering {
@@ -3127,13 +3355,13 @@ impl MonitorRenderer {
             base.span_scale_x = span.scale[0];
             base.span_scale_y = span.scale[1];
         }
-        let adjustments = rt
-            .map(MonitorRuntime::effective_adjustments)
-            .unwrap_or_default();
         if let Content::Scene(scene) = &mut self.content {
-            scene.set_paused(!should_render);
+            let mut adjustments = rt.map(|r| r.adjustments).unwrap_or_default();
+            adjustments.volume = (adjustments.volume * playback.volume).clamp(0.0, 1.0);
+            scene.set_paused(!playback.advance);
             scene.set_sound_owner(sound_owner);
             scene.apply_adjustments(&adjustments);
+            self.dirty |= !scene.has_frame;
             self.dirty |= self
                 .last_uniforms
                 .as_ref()
@@ -3147,7 +3375,13 @@ impl MonitorRenderer {
         let needs_still = self.dirty
             && !matches!(self.content, Content::None)
             && !crate::power::rendering_suspended();
-        if !should_render && !needs_still {
+        let advancing_scene = playback.advance && matches!(self.content, Content::Scene(_));
+        if !(should_render || needs_still || advancing_scene) {
+            if let Content::Scene(scene) = &mut self.content {
+                for v in &mut scene.videos {
+                    v.configure(true, scene.video_settings);
+                }
+            }
             // A new source or a revealed desktop still needs a frame while paused.
             return false;
         }
@@ -3161,9 +3395,10 @@ impl MonitorRenderer {
                 monitor_aspect,
                 geoms,
                 span.is_some(),
+                should_render || needs_still,
                 cursor,
             );
-            return should_render;
+            return playback.advance;
         }
         if let Content::SpanScene(shared) = &self.content {
             // Span just ended: keep this crop on screen until the display's own source is ready.
@@ -3343,18 +3578,21 @@ impl MonitorRenderer {
         monitor_aspect: f32,
         geoms: &[MonitorGeometry],
         spanning: bool,
+        present: bool,
         cursor: &mut CursorPoller,
     ) {
         let time = self.started.elapsed().as_secs_f32();
-        let Some(frame) = self.acquire(device) else {
-            return;
+        let frame = if present {
+            let Some(frame) = self.acquire(device) else {
+                return;
+            };
+            Some(frame)
+        } else {
+            None
         };
         let Content::Scene(scene) = &mut self.content else {
             return;
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("desktop_scene"),
         });
@@ -3402,11 +3640,23 @@ impl MonitorRenderer {
             });
             scene.runtime.step(dt, c.pos, c.left_down, &left, &right);
             scene.sync_script_sounds();
+            let mut awaiting_still = false;
             for v in &mut scene.videos {
-                if let Some(frame) = v.source.latest_frame() {
-                    scene.renderer.upload_video_frame(queue, &v.path, &frame);
-                    v.source.recycle_frame(frame);
-                }
+                let visible = scene.renderer.video_in_use(scene.runtime.graph(), &v.path);
+                awaiting_still |= v.update(
+                    visible,
+                    scene.paused,
+                    scene.video_settings,
+                    now,
+                    |path, frame| scene.renderer.upload_video_frame(queue, path, frame),
+                );
+            }
+            if awaiting_still {
+                // The worker hasn't delivered its first decoded frame. Preserve the previous
+                // desktop and retry on the bounded stalled-surface cadence.
+                self.stalled = true;
+                self.dirty = true;
+                return;
             }
 
             scene.renderer.render(
@@ -3425,6 +3675,14 @@ impl MonitorRenderer {
             scene.has_frame = true;
             scene.content_serial = next_view_id();
         }
+        let Some(frame) = frame else {
+            // Only followers need the newly rendered texture. Leave this desktop crop frozen.
+            queue.submit(Some(encoder.finish()));
+            return;
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         // `from` and `to` are the same scene texture: blur it once, and only when the scene
         // actually drew new pixels this frame and the blurred bars can show.
         if blur_backdrop_visible(&uniforms, true) {
@@ -3555,6 +3813,30 @@ pub fn scene_monitor_size(width: u32, height: u32, scale_factor: f32) -> [f32; 2
     [(width as f32 / s).round(), (height as f32 / s).round()]
 }
 
+/// A slider movement or preset can arrive after the worker took its snapshot and before
+/// the scene becomes live. Reconcile before creating GPU resources and playback plans.
+fn latest_scene_properties<'a>(
+    runtime: &mut SceneRuntime,
+    loaded: &'a SceneDescriptor,
+    rt: Option<&'a MonitorRuntime>,
+) -> anyhow::Result<&'a SceneDescriptor> {
+    let Some(ActiveRuntime::Scene(current)) = rt.map(|rt| &rt.active) else {
+        return Ok(loaded);
+    };
+    if !same_scene(loaded, current) || loaded.user_properties_json == current.user_properties_json {
+        return Ok(loaded);
+    }
+    let old: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&loaded.user_properties_json)?;
+    let mut latest: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&current.user_properties_json)?;
+    for key in old.keys() {
+        latest.entry(key.clone()).or_insert(serde_json::Value::Null);
+    }
+    runtime.apply_user_properties(&serde_json::to_string(&latest)?)?;
+    Ok(current)
+}
+
 /// GPU stage of a scene load on the render thread: SceneRenderer resources, an offscreen
 /// target, scene sounds and embedded videos. The CPU stage ran on the scene load worker.
 fn finish_scene_gpu(
@@ -3570,10 +3852,17 @@ fn finish_scene_gpu(
         vfs,
         mut runtime,
         textures,
+        video_files,
     } = cpu;
+    let desc = latest_scene_properties(&mut runtime, desc, rt)?;
     let scene_size = runtime.graph().scene_size;
     let fit_mode = rt.map_or(FitMode::Fill as u32, |r| r.uniforms.to_fit_mode);
-    let scale = scene_render_scale(scene_size.to_array(), render_px, fit_mode);
+    let scale = bounded_scene_scale(
+        scene_size.to_array(),
+        render_px,
+        fit_mode,
+        device.limits().max_texture_dimension_2d,
+    );
     let (w, h) = (
         scene_target_dimension(scene_size.x * scale),
         scene_target_dimension(scene_size.y * scale),
@@ -3619,7 +3908,7 @@ fn finish_scene_gpu(
         .map(MonitorRuntime::effective_adjustments)
         .unwrap_or_default();
     let videos_started = std::time::Instant::now();
-    let videos = open_embedded_videos(&renderer, &vfs, desc, &adjustments);
+    let videos = open_embedded_videos(&renderer, &video_files, &adjustments);
     tracing::debug!(
         "scene {}: render-thread stage {:?} (renderer load {:?}, videos {:?})",
         desc.scene_file,
@@ -3648,7 +3937,7 @@ fn finish_scene_gpu(
         sound_owner: false,
         sound_volume: None,
         videos,
-        video_settings: None,
+        video_settings: VideoPlaybackSettings::default(),
         speed: 1.0,
         rng: SoundRng::from_time(),
         last_cursor: None,
@@ -3968,6 +4257,7 @@ fn run_renderer(
     let mut was_idle = false;
     let mut last_suspended = false;
     let mut last_span = false;
+    let mut span_status = SpanStatus::default();
     let mut last_clock_minute: Option<i64> = None;
     let mut next_frame_at = Instant::now();
     let mut span_notified: HashSet<(String, u64)> = HashSet::new();
@@ -3986,6 +4276,7 @@ fn run_renderer(
         let loop_start = Instant::now();
         desktop.pump();
         let mut platform_event = false;
+        let mut geometry_changed = false;
         if desktop.take_changed() {
             platform_event = true;
             invalidate_live_monitors();
@@ -4069,7 +4360,7 @@ fn run_renderer(
                 for id in &restore_ids {
                     crate::scheduler::note_monitor_disconnected(id);
                 }
-                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                geometry_changed = true;
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
                 #[cfg(target_os = "windows")]
@@ -4078,6 +4369,7 @@ fn run_renderer(
                 // found. Let the supervisor retry with backoff instead of staying blank.
                 if monitors.is_empty() && !geoms.is_empty() {
                     tracing::warn!("no desktop surfaces after a display change; retrying");
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
                     break RunEnd::SetupFailed;
                 }
             } else {
@@ -4123,12 +4415,13 @@ fn run_renderer(
         }
 
         let epoch = host.epoch();
-        let (interval, transition_secs, span_mode) = {
+        let (interval, transition_secs, span_mode, quality) = {
             let s = settings.lock();
             (
                 frame_interval(&s.fps_cap),
                 s.transition_duration_seconds,
                 is_span_mode(&s.multi_monitor_mode),
+                s.quality_preset.clone(),
             )
         };
         let suspended = crate::power::rendering_suspended();
@@ -4153,18 +4446,26 @@ fn run_renderer(
         crate::audio_bridge::set_tick_hz(crate::audio_bridge::analyzer_hz(
             (1.0 / interval.as_secs_f32().max(0.001)).round() as u32,
         ));
-        let snapshot = host.monitors_snapshot();
+        let previous_source = host.span_source_id();
+        let mut snapshot = host.monitors_snapshot();
         let events = host.drain_render_events();
 
         let mut animating = false;
-        // Span mode: every display shows the source of the span source monitor.
-        let span_on = span_mode && geoms.len() > 1;
-        host.set_span_source(
-            span_on
-                .then(|| span_source_monitor(&geoms).map(str::to_string))
-                .flatten(),
-        );
-        if span_on {
+        let span_enabled = span_mode && geoms.len() > 1;
+        let participating = if span_enabled {
+            span_displays(&geoms, &snapshot)
+        } else {
+            Vec::new()
+        };
+        let span_source_id = span_source_for(&participating, previous_source.as_deref());
+        host.sync_span_source(previous_source.as_deref(), span_source_id);
+        // Notify after routing is live so Hide and Next always see the displayed photo.
+        if span_status.update(&participating, span_source_id, &snapshot) || geometry_changed {
+            let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+        }
+        let spanned =
+            |id: &str| participating.len() > 1 && participating.iter().any(|g| g.id == id);
+        if span_enabled {
             for (id, rt) in &snapshot {
                 if span_unsupported(&rt.active) && span_notified.insert((id.clone(), rt.generation))
                 {
@@ -4183,14 +4484,20 @@ fn run_renderer(
         if span_notified.len() > 64 {
             span_notified.clear();
         }
-        let max_display = photo_display_cap(&geoms, span_on);
+        // Decide span membership before a battery still temporarily covers a native window.
+        let battery_originals =
+            prepare_display_snapshot(host, &mut snapshot, span_source_id, spanned);
+        let span_on = participating.len() > 1;
+        let max_display = if span_on {
+            photo_display_cap(&participating, true)
+        } else {
+            photo_display_cap(&geoms, false)
+        };
         host.set_photo_decode_cap(max_display);
-        let span_rt = span_on
-            .then(|| span_source_monitor(&geoms))
-            .flatten()
-            .and_then(|id| snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt));
+        let span_rt =
+            span_source_id.and_then(|id| snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt));
         let rt_of = |id: &str| {
-            if span_on {
+            if spanned(id) {
                 span_rt
             } else {
                 snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt)
@@ -4200,27 +4507,27 @@ fn run_renderer(
         // scene or photo; the others draw their crop of its texture.
         let span_leader: Option<String> = span_on
             .then(|| {
-                let source = span_source_monitor(&geoms);
                 monitors
                     .iter()
-                    .find(|m| Some(m.monitor_id.as_str()) == source)
-                    .or_else(|| monitors.first())
+                    .find(|m| Some(m.monitor_id.as_str()) == span_source_id)
+                    .or_else(|| monitors.iter().find(|m| spanned(&m.monitor_id)))
                     .map(|m| m.monitor_id.clone())
             })
             .flatten();
-        let follows = |id: &str| span_leader.as_deref().is_some_and(|leader| leader != id);
-        let span_playing = span_on
-            && !suspended
-            && monitors
-                .iter()
-                .any(|m| host.monitor_should_render(&m.monitor_id));
-        // The leader keeps the shared scene running while any spanned display shows it.
-        let playing = |id: &str| {
-            if span_leader.as_deref() == Some(id) {
-                span_playing
+        let follows =
+            |id: &str| spanned(id) && span_leader.as_deref().is_some_and(|leader| leader != id);
+        let playing = |id: &str| !suspended && host.monitor_should_render(id);
+        let span_volume = monitors
+            .iter()
+            .find(|m| spanned(&m.monitor_id) && playing(&m.monitor_id))
+            .map(|m| host.monitor_volume(&m.monitor_id));
+        let playback = |id: &str| {
+            let shared = if span_leader.as_deref() == Some(id) {
+                span_volume
             } else {
-                !suspended && host.monitor_should_render(id)
-            }
+                None
+            };
+            frame_playback(playing(id), host.monitor_volume(id), shared)
         };
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
         for m in &mut monitors {
@@ -4236,18 +4543,23 @@ fn run_renderer(
                 }
             }
             // Scenes render at the size they are shown at: the display, or the span canvas.
-            let render_px = if span_on {
+            let display_px = if spanned(&m.monitor_id) {
                 max_display
             } else {
                 (m.config.width, m.config.height)
             };
+            let render_px = scene_quality_px(display_px, &quality);
             m.mark_current();
             m.sync_content(
                 &gpu.device,
                 &gpu.queue,
                 host,
                 (&worker, &scene_worker),
-                (max_display, render_px),
+                RenderSize {
+                    max_display,
+                    display_px,
+                    render_px,
+                },
                 rt,
             );
             m.finish_scene(&gpu.device, &gpu.queue, rt, render_px);
@@ -4259,23 +4571,24 @@ fn run_renderer(
                 {
                     if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
                         scene.apply_properties(&gpu.device, &gpu.queue, changed_json);
+                        m.dirty = true;
                     }
                 }
                 // A debounced property reload still waiting: keep ticking until it ran.
                 animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
+                m.dirty |= !scene.has_frame;
             }
         }
         let overlay_prefs = host.overlay_prefs();
-        let span_source_id = span_on
-            .then(|| span_source_monitor(&geoms).map(str::to_string))
-            .flatten();
         let overlay_now = chrono::Local::now();
         // One monitor per scene plays its sounds.
         let owners = sound_owners(
             &monitors
                 .iter()
                 .map(|m| match &m.content {
-                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
+                    Content::Scene(scene) => {
+                        Some((scene_key(&scene.desc), playback(&m.monitor_id).advance))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>(),
@@ -4303,16 +4616,22 @@ fn run_renderer(
                 m.dirty = true;
             }
             if hide {
+                if m.following {
+                    // A cleared span also retires an outgoing player on the follower.
+                    if let Some((_, local)) = snapshot.iter().find(|(id, _)| id == &m.monitor_id) {
+                        host.note_presented(&m.monitor_id, local.generation);
+                    }
+                }
                 m.stalled = false;
                 continue;
             }
-            let should_render = playing(&m.monitor_id);
-            let span = span_on
-                .then(|| span_transform(&geoms, &m.monitor_id))
+            let in_span = spanned(&m.monitor_id);
+            let span = in_span
+                .then(|| span_transform(&participating, &m.monitor_id))
                 .flatten();
             m.mark_current();
             // A spanned photo gets one caption, on the display the span is drawn from.
-            let caption_here = !span_on || span_source_id.as_deref() == Some(m.monitor_id.as_str());
+            let caption_here = !in_span || span_source_id == Some(m.monitor_id.as_str());
             let overlay = caption_here
                 .then(|| {
                     photo_overlay_text(
@@ -4327,11 +4646,11 @@ fn run_renderer(
                 &gpu.device,
                 &gpu.queue,
                 rt,
-                should_render,
+                playback(&m.monitor_id),
                 sound_owner,
                 rt.and_then(|r| r.transition_secs)
                     .unwrap_or(transition_secs),
-                &geoms,
+                if in_span { &participating } else { &geoms },
                 span,
                 &mut cursor,
                 overlay.as_ref(),
@@ -4339,8 +4658,33 @@ fn run_renderer(
             if span_leader.as_deref() == Some(m.monitor_id.as_str()) {
                 span_frame = Some(m.span_source());
             }
+            // Two native displays can switch to a GPU source before a single frame.
+            // Only one becomes the leader. Retire the other outgoing window as soon as
+            // that display actually presents the shared crop.
+            if m.following
+                && (m.load_failed
+                    || (!m.dirty
+                        && m.awaiting_photo.is_none()
+                        && (matches!(m.content, Content::SpanScene(_)) || m.to.is_some())))
+            {
+                if let Some((_, local)) = snapshot.iter().find(|(id, _)| id == &m.monitor_id) {
+                    if local.generation != local.presented_generation {
+                        host.note_presented(&m.monitor_id, local.generation);
+                    }
+                }
+            }
             if let Some(rt) = rt {
-                if m.generation == Some(rt.generation)
+                if let Some(&original) = battery_originals.get(&m.monitor_id) {
+                    if m.generation == Some(rt.generation) && m.load_failed {
+                        host.battery_photo_failed(rt.generation);
+                    } else if m.generation == Some(rt.generation)
+                        && !m.dirty
+                        && m.awaiting_photo.is_none()
+                        && m.to.is_some()
+                    {
+                        host.battery_photo_presented(&m.monitor_id, rt.generation, original);
+                    }
+                } else if m.generation == Some(rt.generation)
                     && rt.presented_generation != rt.generation
                     && !m.dirty
                     && m.awaiting_photo.is_none()
@@ -4428,6 +4772,252 @@ mod tests {
         ));
         // A clock that went backwards must not wedge the reload.
         assert!(!super::reload_due(Some(now + Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn a_newer_hide_cuts_the_rejected_photo_but_keeps_the_battery_still() {
+        let host = WallpaperHost::new();
+        host.set_battery_photo(Some("still.jpg".into()));
+        let path = PathBuf::from("hidden.jpg");
+        let hidden = host.set_photo("A", path.clone(), None);
+        host.set_policy(
+            "A",
+            truongpaper_platform::MonitorPlaybackPolicy::PausedBattery,
+        );
+        host.invalidate_photo(&path);
+        let prepared = || {
+            let mut snapshot = host.monitors_snapshot();
+            prepare_display_snapshot(&host, &mut snapshot, None, |_| false);
+            snapshot.remove(0).1
+        };
+        let cleared = prepared();
+        assert_eq!(cleared.active, ActiveRuntime::Photo { path: None });
+        assert!(should_cut_photo(&cleared, Some(hidden)));
+
+        host.set_runtime(
+            "A",
+            ActiveRuntime::Scene(scene_job("A", 1).desc),
+            Default::default(),
+            false,
+        );
+        let cover = prepared();
+        assert!(cover.generation < hidden);
+        assert!(should_cut_photo(&cover, Some(hidden)));
+        assert!(!should_cut_photo(&prepared(), Some(cover.generation)));
+    }
+
+    #[test]
+    fn visible_span_member_gets_the_battery_still_even_with_a_fullscreen_leader() {
+        use truongpaper_platform::MonitorPlaybackPolicy::{
+            PausedBattery, PausedFullscreen, Playing,
+        };
+        let host = WallpaperHost::new();
+        let scene = ActiveRuntime::Scene(scene_job("A", 1).desc);
+        host.set_runtime("A", scene.clone(), Default::default(), false);
+        host.set_photo("B", "other.jpg".into(), None);
+        let generation = host.monitor("A").unwrap().generation;
+        let spanned = |id: &str| matches!(id, "A" | "B");
+        host.set_battery_photo(Some("still.jpg".into()));
+        for (leader, follower) in [
+            (PausedFullscreen, PausedBattery),
+            (PausedBattery, PausedFullscreen),
+        ] {
+            host.set_policy("A", leader);
+            host.set_policy("B", follower);
+            let mut snapshot = host.monitors_snapshot();
+            let covers = prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned);
+            assert_eq!(covers.get("A"), Some(&generation));
+            assert_eq!(
+                snapshot[0].1.active,
+                ActiveRuntime::Photo {
+                    path: Some("still.jpg".into())
+                }
+            );
+            assert_eq!(snapshot[0].1.policy, leader);
+            assert_eq!(snapshot[1].1.policy, follower);
+            assert_eq!(host.monitor("A").unwrap().active, scene);
+        }
+        host.set_policy("A", PausedFullscreen);
+        host.set_policy("B", Playing);
+        host.set_policy("C", PausedBattery);
+        let mut snapshot = host.monitors_snapshot();
+        assert!(prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned).is_empty());
+        assert_eq!(snapshot[0].1.active, scene);
+        assert_eq!(snapshot[0].1.generation, generation);
+        // The cached still can disappear before the next policy probe.
+        host.set_policy("B", PausedBattery);
+        host.set_battery_photo(None);
+        let mut snapshot = host.monitors_snapshot();
+        assert!(prepare_display_snapshot(&host, &mut snapshot, Some("A"), spanned).is_empty());
+        assert_eq!(snapshot[0].1.active, scene);
+        assert_eq!(snapshot[0].1.generation, generation);
+    }
+
+    #[test]
+    fn spanned_scene_advances_for_only_the_displays_that_are_playing() {
+        for spanned in [false, true] {
+            for leader in [false, true] {
+                for follower in [false, true] {
+                    let shared = (spanned && follower).then_some(0.25);
+                    let a = frame_playback(leader, 0.75, shared);
+                    let b = frame_playback(follower, 0.25, None);
+                    assert_eq!(a.present, leader);
+                    assert_eq!(a.advance, leader || (spanned && follower));
+                    assert_eq!(a.volume, if leader { 0.75 } else { shared.unwrap_or(0.0) });
+                    assert_eq!(b.present, follower);
+                    assert_eq!(b.advance, follower);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn span_changes_refresh_follower_controls_once_without_refocusing_studio() {
+        let host = WallpaperHost::new();
+        let displays = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1280.0, 0.0, 1280.0, 720.0, 1.0),
+        ];
+        host.set_photo("A", "x.jpg".into(), None);
+        host.set_photo("B", "y.jpg".into(), None);
+        let mut status = SpanStatus::default();
+        let mut refresh = |enabled: bool| {
+            let snapshot = host.monitors_snapshot();
+            let members = if enabled {
+                span_displays(&displays, &snapshot)
+            } else {
+                Vec::new()
+            };
+            let previous = host.span_source_id();
+            let leader = span_source_for(&members, previous.as_deref());
+            host.sync_span_source(previous.as_deref(), leader);
+            status.update(&members, leader, &snapshot)
+        };
+        assert!(!refresh(false));
+        assert!(refresh(true));
+        assert_eq!(host.route_apply("B", true), "A");
+        host.set_user_paused(Some("B"), true);
+        assert!(!refresh(true));
+
+        // A playlist can start on the already-visible photo, then draw a new one.
+        host.set_source(
+            "A",
+            WallpaperSource::Playlist {
+                playlist_id: "walk".into(),
+            },
+            None,
+            Default::default(),
+        );
+        assert!(refresh(true));
+        host.set_photo("A", "next.jpg".into(), None);
+        assert!(refresh(true));
+        assert!(!refresh(true));
+        host.set_span_source(Some("B".into()));
+        assert!(refresh(true));
+        assert_eq!(host.route_apply("A", true), "B");
+        assert!(refresh(false));
+        assert_eq!(host.route_apply("B", true), "B");
+        assert!(!refresh(false));
+    }
+
+    #[test]
+    fn span_refresh_ignores_display_order_and_changes_outside_the_span() {
+        let mut status = SpanStatus::default();
+        let mut displays = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1280.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("C", 2560.0, 0.0, 1280.0, 720.0, 1.0),
+        ];
+        let host = WallpaperHost::new();
+        let mut refresh = |members: &[MonitorGeometry]| {
+            status.update(members, Some("A"), &host.monitors_snapshot())
+        };
+        assert!(refresh(&displays[..2]));
+        host.set_photo("C", "independent.jpg".into(), None);
+        assert!(!refresh(&displays[..2]));
+        displays.swap(1, 2);
+        assert!(refresh(&displays[..2]));
+        assert!(refresh(&displays));
+        displays.swap(1, 2);
+        assert!(!refresh(&displays));
+        host.set_photo("B", "restored.jpg".into(), None);
+        assert!(refresh(&displays));
+        assert!(refresh(&displays[..1]));
+        assert!(!refresh(&displays[..1]));
+    }
+
+    #[test]
+    fn native_displays_leave_a_span_and_can_replace_its_source() {
+        let host = WallpaperHost::new();
+        let geoms = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1280.0, 0.0, 1280.0, 720.0, 1.0),
+        ];
+        host.set_photo("A", "photo.jpg".into(), None);
+        host.set_span_source(Some("A".into()));
+        for kind in [
+            crate::host::WebviewKind::Web,
+            crate::host::WebviewKind::Video,
+        ] {
+            host.set_runtime(
+                "B",
+                ActiveRuntime::Webview {
+                    kind,
+                    label: "native".into(),
+                    preview_path: None,
+                },
+                Default::default(),
+                false,
+            );
+            let participants = span_displays(&geoms, &host.monitors_snapshot());
+            assert_eq!(participants, geoms[..1]);
+            assert_eq!(host.route_apply("B", true), "B");
+        }
+        let generation = host.set_photo("B", "replacement.jpg".into(), None);
+        let participants = span_displays(&geoms, &host.monitors_snapshot());
+        assert_eq!(participants, geoms);
+        assert_eq!(
+            span_source_for(&participants, host.span_source_id().as_deref()),
+            Some("B")
+        );
+        // A stale rendering pass must not take the assignment back.
+        host.sync_span_source(Some("A"), None);
+        assert_eq!(host.span_source_id().as_deref(), Some("B"));
+        assert!(host.note_presented("B", generation));
+        host.set_runtime("B", ActiveRuntime::None, Default::default(), false);
+        let participants = span_displays(&geoms, &host.monitors_snapshot());
+        assert_eq!(span_source_for(&participants, Some("B")), Some("A"));
+    }
+
+    #[test]
+    fn quality_presets_change_render_resolution_with_uniform_device_limits() {
+        let display = (1920, 1080);
+        for (preset, expected) in [
+            ("low", (960, 540)),
+            ("medium", (1440, 810)),
+            ("high", display),
+            ("ultra", (2400, 1350)),
+            ("unknown", display),
+        ] {
+            let target = scene_quality_px(display, preset);
+            let scale = bounded_scene_scale([1920.0, 1080.0], target, FitMode::Fill as u32, 8192);
+            assert_eq!(
+                (
+                    scene_target_dimension(1920.0 * scale),
+                    scene_target_dimension(1080.0 * scale)
+                ),
+                expected
+            );
+        }
+        let target = scene_quality_px((7680, 4320), "ultra");
+        let scale = bounded_scene_scale([7680.0, 4320.0], target, FitMode::Fill as u32, 4096);
+        assert_eq!(
+            (
+                scene_target_dimension(7680.0 * scale),
+                scene_target_dimension(4320.0 * scale)
+            ),
+            (4096, 2304)
+        );
     }
 
     #[test]
@@ -4692,6 +5282,71 @@ mod tests {
         // A stall is capped before scaling; nonsense speeds fall back to the clamp.
         assert!((scene_step_dt(Duration::from_secs(3), 2.0) - 0.2).abs() < 1e-6);
         assert!((scene_step_dt(frame, f32::NAN) - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paused_video_primes_muted_once_and_hidden_video_never_polls() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        #[derive(Default)]
+        struct Decoder {
+            polls: Cell<u32>,
+            paused: Cell<bool>,
+            muted: Cell<bool>,
+        }
+        struct Source(Rc<Decoder>);
+        impl VideoFrameSource for Source {
+            fn latest_frame(&mut self) -> Option<truongpaper_renderer::VideoFrame> {
+                let count = self.0.polls.get() + 1;
+                self.0.polls.set(count);
+                (count > 1).then(|| truongpaper_renderer::VideoFrame {
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    format: truongpaper_renderer::VideoPixelFormat::Bgra8,
+                    data: vec![0; 4],
+                })
+            }
+            fn set_paused(&mut self, paused: bool) {
+                self.0.paused.set(paused);
+            }
+            fn apply_settings(&mut self, settings: VideoPlaybackSettings) {
+                self.0.muted.set(settings.is_effectively_muted());
+            }
+        }
+        let decoder = Rc::new(Decoder::default());
+        let mut v = EmbeddedVideo::new(
+            "clip".into(),
+            Box::new(Source(decoder.clone())),
+            &Default::default(),
+        );
+        let now = Instant::now();
+        let settings = VideoPlaybackSettings::default();
+        assert!(!v.update(false, false, settings, now, |_, _| panic!()));
+        assert_eq!(decoder.polls.get(), 0);
+        assert!(decoder.paused.get() && decoder.muted.get());
+        assert!(v.update(true, true, settings, now, |_, _| panic!()));
+        assert!(!decoder.paused.get() && decoder.muted.get());
+        assert!(!v.update(true, true, settings, now, |_, _| true));
+        assert!(decoder.paused.get() && decoder.muted.get());
+        assert!(!v.update(true, true, settings, now, |_, _| panic!()));
+        assert_eq!(decoder.polls.get(), 2);
+        assert!(!v.update(true, false, settings, now, |_, _| true));
+        assert!(!decoder.paused.get() && !decoder.muted.get());
+        assert!(!v.update(false, false, settings, now, |_, _| panic!()));
+        assert!(decoder.paused.get() && decoder.muted.get());
+        assert_eq!(decoder.polls.get(), 3);
+        // Failed uploads and an unavailable decoder also have a bounded pause path.
+        v.has_frame = false;
+        assert!(v.update(true, true, settings, now, |_, _| false));
+        assert!(!v.update(
+            true,
+            true,
+            settings,
+            now + VIDEO_STILL_TIMEOUT,
+            |_, _| panic!()
+        ));
+        assert!(decoder.paused.get() && decoder.muted.get());
     }
 
     #[test]
@@ -5007,6 +5662,60 @@ mod tests {
             bc_textures: false,
             wallpaper_id: None,
         }
+    }
+
+    #[test]
+    fn loading_worker_extracts_embedded_video_and_latest_properties_reach_the_scene() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("materials")).unwrap();
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2";
+        let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+        for value in [0i32, 32, 16, 16, 16, 16, 0] {
+            tex.extend(value.to_le_bytes());
+        }
+        tex.extend(b"TEXB0003\0");
+        for value in [1, -1, 1, 16, 16, 0, 0, mp4.len() as i32] {
+            tex.extend(value.to_le_bytes());
+        }
+        tex.extend(mp4);
+        std::fs::write(root.join("materials/clip.tex"), tex).unwrap();
+        std::fs::write(
+            root.join("model.json"),
+            r#"{"material":"materials/clip.json","width":16,"height":16}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("materials/clip.json"),
+            r#"{"passes":[{"shader":"genericimage2","textures":["clip"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scene.json"),
+            r#"{
+          "general":{"orthogonalprojection":{"width":16,"height":16}},
+          "objects":[{"name":"Movie","image":"model.json","alpha":{"user":"alpha","value":1}}]
+        }"#,
+        )
+        .unwrap();
+        let mut job = scene_job("A", 7);
+        job.desc.install_dir = root.into();
+        job.desc.user_properties_json = r#"{"alpha":0.25,"obsolete":3}"#.into();
+        let done = run_scene_job(job, &|| true).unwrap();
+        let mut cpu = done.result.unwrap();
+        let file = &cpu.video_files["materials/clip.tex"];
+        assert_eq!(std::fs::read(file).unwrap(), mp4);
+        assert_eq!(cpu.runtime.graph().layers[0].alpha, 0.25);
+        let mut current = done.desc.clone();
+        current.user_properties_json = r#"{"alpha":{"value":0.75}}"#.into();
+        let rt = MonitorRuntime {
+            active: ActiveRuntime::Scene(current.clone()),
+            ..Default::default()
+        };
+        let latest = latest_scene_properties(&mut cpu.runtime, &done.desc, Some(&rt)).unwrap();
+        assert_eq!(latest, &current);
+        assert_eq!(cpu.runtime.graph().layers[0].alpha, 0.75);
+        assert!(!cpu.runtime.graph().user_props.contains_key("obsolete"));
     }
 
     #[test]

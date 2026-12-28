@@ -60,7 +60,7 @@ impl LiveMonitor {
     }
 }
 
-/// Monitor ids from id bases (the OS display name on macOS, the connected monitor's device path
+/// Monitor ids from id bases (the display UUID on macOS, the connected monitor's device path
 /// on Windows): `DISPLAY-<n>` when unnamed, and a `#<k>` suffix for duplicates (two identical
 /// external panels on macOS).
 pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
@@ -90,7 +90,8 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
 ///
 /// Windows reports GDI names (`\\.\DISPLAY5`) that grow as monitors reconnect, so ids come from
 /// the connected monitor ([`truongpaper_platform::display_identity`]) and names from its EDID
-/// ("DELL U2720Q", else "Display <n>"). Elsewhere the OS name is stable and readable.
+/// ("DELL U2720Q", else "Display <n>"). macOS keeps the friendly name separate from its UUID.
+#[cfg(not(target_os = "macos"))]
 fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, Vec<String>) {
     use truongpaper_platform::display_identity::{display_identities, display_names};
     let identities = display_identities();
@@ -125,11 +126,60 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn panel_id_candidates(
+    names: &[Option<String>],
+    panel_ids: &[Option<String>],
+) -> Vec<(String, String)> {
+    // A generated index (including " #2") is only meaningful for one enumeration.
+    // Pass duplicate names through unchanged so the migration can reject both.
+    names
+        .iter()
+        .zip(panel_ids)
+        .filter_map(|(name, id)| {
+            let name = name.as_deref()?.trim();
+            let id = id.as_deref()?;
+            if name.is_empty()
+                || name.starts_with("MAC-")
+                || !id.starts_with("MAC-")
+                || panel_ids
+                    .iter()
+                    .filter(|p| p.as_deref() == Some(id))
+                    .count()
+                    != 1
+            {
+                return None;
+            }
+            Some((name.to_owned(), id.to_owned()))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn stable_panel_ids(monitors: &[tauri::Monitor]) -> Vec<Option<String>> {
+    monitors
+        .iter()
+        .map(|m| {
+            let scale = m.scale_factor().max(1.0);
+            let x = (m.position().x as f64 + m.size().width as f64 * 0.5) / scale;
+            let y = (m.position().y as f64 + m.size().height as f64 * 0.5) / scale;
+            truongpaper_platform::display_identity::mac_display_id_at(x, y)
+                .or_else(|| m.name().cloned())
+        })
+        .collect()
+}
+
 pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
     let monitors = app.available_monitors().unwrap_or_default();
     let primary = app.primary_monitor().ok().flatten();
     let os_names: Vec<Option<String>> = monitors.iter().map(|m| m.name().cloned()).collect();
+    #[cfg(not(target_os = "macos"))]
     let (id_bases, names) = monitor_ids_and_names(&os_names);
+    #[cfg(target_os = "macos")]
+    let (id_bases, names) = (
+        stable_panel_ids(&monitors),
+        truongpaper_platform::display_identity::display_names(&os_names),
+    );
     let ids = assign_monitor_ids(&id_bases);
     let mut out: Vec<LiveMonitor> = monitors
         .iter()
@@ -151,6 +201,13 @@ pub fn live_monitors(app: &AppHandle) -> Vec<LiveMonitor> {
         out[0].is_primary = true;
     }
     out
+}
+
+#[cfg(target_os = "macos")]
+pub fn mac_legacy_monitor_ids(app: &AppHandle) -> Vec<(String, String)> {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let names: Vec<_> = monitors.iter().map(|m| m.name().cloned()).collect();
+    panel_id_candidates(&names, &stable_panel_ids(&monitors))
 }
 
 /// `(monitor_id, is_portrait)` for every connected display.
@@ -191,18 +248,40 @@ pub(crate) async fn lock_monitor_apply(monitor_id: &str) -> tokio::sync::OwnedMu
 
 /// Newest user apply request per monitor. When several clicks queue behind a slow apply,
 /// only the newest one runs; the ones in between are skipped instead of each loading in turn.
-static APPLY_TICKETS: LazyLock<parking_lot::Mutex<HashMap<String, u64>>> =
-    LazyLock::new(Default::default);
+static APPLY_TICKETS: LazyLock<
+    parking_lot::Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+> = LazyLock::new(Default::default);
 
-fn take_apply_ticket(monitor_id: &str) -> u64 {
+pub(crate) fn take_apply_ticket(monitor_id: &str) -> u64 {
     let mut tickets = APPLY_TICKETS.lock();
-    let ticket = tickets.entry(monitor_id.to_string()).or_default();
-    *ticket += 1;
-    *ticket
+    let ticket = tickets
+        .entry(monitor_id.to_string())
+        .or_insert_with(|| tokio::sync::watch::channel(0).0);
+    ticket.send_modify(|v| *v = v.wrapping_add(1));
+    let version = *ticket.borrow();
+    version
+}
+
+pub(crate) fn watch_apply(monitor_id: &str) -> tokio::sync::watch::Receiver<u64> {
+    APPLY_TICKETS
+        .lock()
+        .entry(monitor_id.to_string())
+        .or_insert_with(|| tokio::sync::watch::channel(0).0)
+        .subscribe()
+}
+
+pub(crate) fn apply_version(monitor_id: &str) -> u64 {
+    APPLY_TICKETS
+        .lock()
+        .get(monitor_id)
+        .map_or(0, |ticket| *ticket.borrow())
 }
 
 fn is_latest_apply(monitor_id: &str, ticket: u64) -> bool {
-    APPLY_TICKETS.lock().get(monitor_id).copied() == Some(ticket)
+    APPLY_TICKETS
+        .lock()
+        .get(monitor_id)
+        .is_some_and(|current| *current.borrow() == ticket)
 }
 
 /// Multi-monitor applies always lock sorted, unique IDs to avoid opposing clone deadlocks.
@@ -370,7 +449,7 @@ async fn start_wallpaper_runtime(
     let props = effective_user_properties(&item.project_json, &item.user_properties);
     let host = &state.host;
     let activate = || -> Result<(), String> {
-        db::set_monitor_source(&state.db.lock(), monitor_id, source)?;
+        persist_source(&state.db.lock(), monitor_id, source, Some(wallpaper_id))?;
         let (transition, secs) = transition_for(state, source);
         host.set_source(
             monitor_id,
@@ -401,12 +480,6 @@ async fn start_wallpaper_runtime(
             return Err(message);
         }
     }
-    if !matches!(
-        kind,
-        Ok(WallpaperRuntimeKind::Web | WallpaperRuntimeKind::Video)
-    ) {
-        activate()?;
-    }
     match kind {
         Ok(WallpaperRuntimeKind::Scene) => {
             let scene_file = if project_file.is_empty() {
@@ -420,6 +493,7 @@ async fn start_wallpaper_runtime(
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+            activate()?;
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Scene(SceneDescriptor {
@@ -520,6 +594,7 @@ async fn start_wallpaper_runtime(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            activate()?;
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Application { exe_path: exe },
@@ -534,11 +609,7 @@ async fn start_wallpaper_runtime(
             "'{}' is a Windows-only Application wallpaper",
             item.title
         )),
-        Err(err) => {
-            tracing::warn!("{}: {err}; nothing is rendered", item.title);
-            host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
-            Ok(())
-        }
+        Err(err) => Err(format!("Cannot play '{}': {err}", item.title)),
     }
 }
 
@@ -551,6 +622,7 @@ pub(crate) async fn show_library_wallpaper(
     wallpaper_id: &str,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    let _files = crate::commands::library::lock_wallpaper_changes(wallpaper_id).await;
     let row = {
         let conn = state.db.lock();
         db::get_wallpaper(&conn, wallpaper_id)?
@@ -634,6 +706,7 @@ pub(crate) fn forward_properties(
             }
         )
     }) {
+        wallpaper_webview::remember_web_properties(wallpaper_id, changed);
         match web_properties_js(changed) {
             Ok(js) => wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &js),
             Err(err) => tracing::warn!("property update for {wallpaper_id}: {err}"),
@@ -690,8 +763,7 @@ pub(crate) fn set_photo_host_source(
     Ok(source)
 }
 
-/// Shows the monitor's current photo, or draws one from the queue. `draw_new` always draws the
-/// next photo (playlist `photo_api_draw` items and scheduled rotations).
+/// A direct photo source, either restored or advanced by the scheduler.
 pub(crate) async fn show_photo(
     app: &AppHandle,
     state: &AppState,
@@ -699,37 +771,96 @@ pub(crate) async fn show_photo(
     monitor_id: &str,
     draw_new: bool,
 ) -> Result<(), String> {
-    let (_, transition) = settings_modes(state);
-    let current = if draw_new {
-        None
-    } else {
+    show_photo_source(
+        app,
+        state,
+        photo,
+        monitor_id,
+        draw_new,
+        &WallpaperSource::PhotoApi,
+    )
+    .await
+}
+
+/// Keep the existing assignment until a replacement is ready. In particular a playlist
+/// draw must not clear a visible photo while a network request is still in flight.
+async fn show_photo_source(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+    draw_new: bool,
+    source: &WallpaperSource,
+) -> Result<(), String> {
+    let choice = watch_apply(monitor_id);
+    let current = {
         let conn = state.db.lock();
         truongpaper_core::current_photo_by_monitor(&conn, &state.app_data_dir)
             .map_err(|e| e.to_string())?
             .remove(monitor_id)
             .flatten()
-    };
+    }
+    .filter(|item| Path::new(&item.file_path).is_file());
     let match_orientation = state.settings.lock().skip_mismatched_orientation;
-    // Last resort when nothing else can be drawn: a photo in the other orientation beats an
-    // empty display.
-    let current_any = current.clone();
-    let current = current.filter(|item| {
-        !match_orientation || crate::commands::photo::photo_matches_display(app, monitor_id, item)
-    });
-    match current {
-        Some(item) => {
-            let path = PathBuf::from(&item.file_path);
-            let on_screen = state.host.monitor(monitor_id).is_some_and(|rt| {
-                rt.active
-                    == ActiveRuntime::Photo {
-                        path: Some(path.clone()),
-                    }
-            });
-            let decoded = if on_screen {
-                None
-            } else {
-                crate::commands::photo::decode_for_desktop(&state.host, &path).await
-            };
+    let should_draw = draw_new
+        || current.as_ref().is_none_or(|item| {
+            match_orientation
+                && !crate::commands::photo::photo_matches_display(app, monitor_id, item)
+        });
+    if should_draw {
+        match rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new, source).await {
+            Ok(_) => return Ok(()),
+            Err(_) if choice.has_changed().unwrap_or(true) => return Ok(()),
+            Err(err) => {
+                // A failed transition never changes a running non-photo wallpaper.
+                if state.host.monitor(monitor_id).is_some_and(|rt| {
+                    !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                }) {
+                    return Err(err);
+                }
+                tracing::debug!("no new photo for {monitor_id}: {err}");
+            }
+        }
+    }
+
+    // A failed launch draw can still restore the last visible photo, including when
+    // the user has since disabled the last album. Hide must win over a slow decode.
+    let _rotation = photo.rotation_mutex.lock().await;
+    if let Some(item) = current {
+        let path = PathBuf::from(&item.file_path);
+        let on_screen = state.host.monitor(monitor_id).is_some_and(|rt| {
+            rt.active
+                == ActiveRuntime::Photo {
+                    path: Some(path.clone()),
+                }
+        });
+        let decoded = if on_screen {
+            None
+        } else {
+            crate::commands::photo::decode_for_desktop(&state.host, &path).await
+        };
+        if choice.has_changed().unwrap_or(true) {
+            return Ok(());
+        }
+        let restored = {
+            let mut conn = state.db.lock();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let valid = truongpaper_core::current_photo_by_monitor(&tx, &state.app_data_dir)
+                .map_err(|e| e.to_string())?
+                .get(monitor_id)
+                .and_then(Option::as_ref)
+                .is_some_and(|saved| saved.id == item.id)
+                && path.is_file()
+                && (on_screen || !state.host.live_renderer_attached() || decoded.is_some());
+            if valid {
+                persist_source(&tx, monitor_id, source, None)?;
+                truongpaper_core::assign_photo_to_monitor(&tx, monitor_id, &item.id)
+                    .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            valid
+        };
+        if restored {
             let source = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
             if !on_screen {
@@ -742,54 +873,86 @@ pub(crate) async fn show_photo(
                     monitor_id,
                     source: &source,
                     current_item: Some(&item),
-                    transition_used: transition.as_str(),
+                    transition_used: settings_modes(state).1.as_str(),
                 },
             );
-        }
-        None => {
-            // The source is already persisted; an empty queue / offline API is not fatal here.
-            if let Err(err) =
-                rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new).await
-            {
-                tracing::warn!("no photo available for {monitor_id} yet: {err}");
-                if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).exists()) {
-                    let path = PathBuf::from(&item.file_path);
-                    let decoded =
-                        crate::commands::photo::decode_for_desktop(&state.host, &path).await;
-                    set_photo_host_source(state, monitor_id)?;
-                    crate::commands::photo::set_host_caption(app, state, &item);
-                    crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
-                    state.host.set_photo(monitor_id, path, decoded);
-                    return Ok(());
-                }
-                if let Some(previous) = state.host.monitor(monitor_id).filter(|rt| {
-                    !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
-                }) {
-                    db::set_monitor_source(&state.db.lock(), monitor_id, &previous.source)?;
-                    return Err(err);
-                }
-                let source = set_photo_host_source(state, monitor_id)?;
-                state.host.ensure_photo_runtime(monitor_id);
-                if state
-                    .host
-                    .monitor(monitor_id)
-                    .is_some_and(|rt| rt.active == (ActiveRuntime::Photo { path: None }))
-                {
-                    crate::commands::photo::retry_empty_displays_later(app);
-                    let _ = app.emit(
-                        EVENT_WALLPAPER_CHANGED,
-                        WallpaperChangedPayload::<truongpaper_photo_api::PhotoItem> {
-                            monitor_id,
-                            source: &source,
-                            current_item: None,
-                            transition_used: transition.as_str(),
-                        },
-                    );
-                }
-            }
+            return Ok(());
         }
     }
+    if choice.has_changed().unwrap_or(true) {
+        return Ok(());
+    }
+    {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        persist_source(&tx, monitor_id, source, None)?;
+        tx.execute(
+            "UPDATE monitor_assignments SET current_photo_id = NULL WHERE monitor_id = ?1",
+            [monitor_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    let source = set_photo_host_source(state, monitor_id)?;
+    state.host.set_runtime(
+        monitor_id,
+        ActiveRuntime::Photo { path: None },
+        Default::default(),
+        false,
+    );
+    crate::commands::photo::retry_empty_displays_later(app);
+    let _ = app.emit(
+        EVENT_WALLPAPER_CHANGED,
+        WallpaperChangedPayload::<truongpaper_photo_api::PhotoItem> {
+            monitor_id,
+            source: &source,
+            current_item: None,
+            transition_used: settings_modes(state).1.as_str(),
+        },
+    );
     Ok(())
+}
+
+/// An edit or deletion may have won the race while a file was loading. Check
+/// playlist membership under the same SQLite lock as the assignment.
+pub(crate) fn persist_source(
+    conn: &rusqlite::Connection,
+    monitor_id: &str,
+    source: &WallpaperSource,
+    wallpaper_id: Option<&str>,
+) -> Result<(), String> {
+    if let WallpaperSource::Playlist { playlist_id } = source {
+        let item = wallpaper_id.map_or(PlaylistItem::PhotoApiDraw, |id| PlaylistItem::Workshop {
+            wallpaper_id: id.to_owned(),
+        });
+        let available = db::get_playlist(conn, playlist_id)?.is_some_and(|p| {
+            crate::scheduler::playlist_item_allowed(p.mode, &item) && p.items.contains(&item)
+        });
+        if !available {
+            return Err("The playlist changed.".into());
+        }
+    }
+    db::set_monitor_source(conn, monitor_id, source)
+}
+
+/// An item being removed is never a valid rollback destination.
+pub(crate) async fn fall_back_after_removal(
+    app: &AppHandle,
+    state: &AppState,
+    photo: &PhotoServiceState,
+    monitor_id: &str,
+) -> Result<(), String> {
+    if show_photo(app, state, photo, monitor_id, false)
+        .await
+        .is_ok()
+        && state
+            .host
+            .monitor(monitor_id)
+            .is_some_and(|rt| matches!(rt.active, ActiveRuntime::Photo { path: Some(_) }))
+    {
+        return Ok(());
+    }
+    show_no_wallpaper(app, state, monitor_id)
 }
 
 /// Index of the playlist item `monitor_apply_wallpaper` shows first (the first item allowed by
@@ -819,11 +982,7 @@ pub(crate) async fn show_playlist_item(
             show_library_wallpaper(app, state, monitor_id, wallpaper_id, source).await
         }
         PlaylistItem::PhotoApiDraw => {
-            {
-                let conn = state.db.lock();
-                db::set_monitor_source(&conn, monitor_id, &source)?;
-            }
-            show_photo(app, state, photo, monitor_id, draw_new_photo).await
+            show_photo_source(app, state, photo, monitor_id, draw_new_photo, &source).await
         }
     }
 }
@@ -875,13 +1034,7 @@ pub(crate) async fn apply_source(
     source: &WallpaperSource,
 ) -> Result<(), String> {
     match source {
-        WallpaperSource::PhotoApi => {
-            {
-                let conn = state.db.lock();
-                db::set_monitor_source(&conn, monitor_id, source)?;
-            }
-            show_photo(app, state, photo, monitor_id, false).await
-        }
+        WallpaperSource::PhotoApi => show_photo(app, state, photo, monitor_id, false).await,
         WallpaperSource::Workshop { wallpaper_id } => {
             show_library_wallpaper(app, state, monitor_id, wallpaper_id, source.clone()).await
         }
@@ -890,29 +1043,9 @@ pub(crate) async fn apply_source(
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {
-            let (playlist, available) = {
-                let conn = state.db.lock();
-                let playlist = db::get_playlist(&conn, playlist_id)?
-                    .ok_or_else(|| format!("Playlist '{playlist_id}' not found"))?;
-                // First item allowed by the mode whose wallpaper is still in the library.
-                let mut available = None;
-                for (index, item) in playlist.items.iter().enumerate() {
-                    if !crate::scheduler::playlist_item_allowed(playlist.mode, item) {
-                        continue;
-                    }
-                    let exists = match item {
-                        PlaylistItem::Workshop { wallpaper_id } => {
-                            db::get_wallpaper(&conn, wallpaper_id)?.is_some()
-                        }
-                        PlaylistItem::PhotoApiDraw => true,
-                    };
-                    if exists {
-                        available = Some(index);
-                        break;
-                    }
-                }
-                (playlist, available)
-            };
+            let playlist = db::get_playlist(&state.db.lock(), playlist_id)?
+                .ok_or_else(|| format!("Playlist '{playlist_id}' not found"))?;
+            let available = first_playable_item(&state.db, &playlist)?.map(|(index, _)| index);
             if playlist.items.is_empty() {
                 return Err(format!("Playlist '{}' has no items", playlist.name));
             }
@@ -931,7 +1064,12 @@ pub(crate) async fn apply_source(
                 &playlist.items[index],
                 false,
             )
-            .await
+            .await?;
+            if first_playlist_index(&playlist) != Some(index) {
+                // A disconnected project was skipped even during launch restore.
+                crate::scheduler::note_manual_rotation(Some(monitor_id), true);
+            }
+            Ok(())
         }
     }
 }
@@ -948,13 +1086,14 @@ pub async fn monitors_list(
     Ok(live_monitors(&app)
         .into_iter()
         .map(|m| {
-            let runtime = state.host.monitor(&m.id).filter(|rt| rt.generation != 0);
+            let shown = state.host.route_apply(&m.id, true);
+            let runtime = state.host.monitor(&shown).filter(|rt| rt.generation != 0);
             let volume = state.host.monitor_volume(&m.id);
             MonitorInfo {
                 active_source: runtime
                     .as_ref()
                     .map(|rt| rt.source.clone())
-                    .or_else(|| sources.get(&m.id).cloned())
+                    .or_else(|| sources.get(&shown).cloned())
                     .unwrap_or_default(),
                 active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id),
                 is_portrait: m.is_portrait(),
@@ -972,6 +1111,62 @@ pub async fn monitors_list(
         .collect())
 }
 
+/// Whether this entry can play here and, if so, whether it uses the shared GPU
+/// canvas. Retain offline and platform-specific references for the next sync.
+pub(crate) fn playlist_item_span(
+    database: &parking_lot::Mutex<rusqlite::Connection>,
+    item: &PlaylistItem,
+) -> Result<Option<bool>, String> {
+    let PlaylistItem::Workshop { wallpaper_id } = item else {
+        return Ok(Some(true));
+    };
+    let row = db::get_wallpaper(&database.lock(), wallpaper_id)?;
+    let Some(row) = row else { return Ok(None) };
+    if !matches!(
+        row.wallpaper_type.as_str(),
+        "scene" | "video" | "web" | "application"
+    ) || !is_wallpaper_type_supported_on_this_os(&row.wallpaper_type)
+        || !Path::new(&row.install_dir).join("project.json").is_file()
+    {
+        return Ok(None);
+    }
+    Ok(Some(row.wallpaper_type == "scene"))
+}
+
+pub(crate) fn first_playable_item(
+    database: &parking_lot::Mutex<rusqlite::Connection>,
+    playlist: &Playlist,
+) -> Result<Option<(usize, bool)>, String> {
+    for (index, item) in playlist.items.iter().enumerate() {
+        if crate::scheduler::playlist_item_allowed(playlist.mode, item) {
+            if let Some(span) = playlist_item_span(database, item)? {
+                return Ok(Some((index, span)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Only GPU content is shared. Resolve its destination before the lock, history write
+/// and renderer activation so every step uses the same monitor.
+fn uses_span(state: &AppState, source: &WallpaperSource) -> Result<bool, String> {
+    match source {
+        WallpaperSource::PhotoApi => Ok(true),
+        WallpaperSource::None => Ok(false),
+        WallpaperSource::Workshop { wallpaper_id } => {
+            Ok(db::get_wallpaper(&state.db.lock(), wallpaper_id)?
+                .is_some_and(|row| row.wallpaper_type == "scene"))
+        }
+        WallpaperSource::Playlist { playlist_id } => {
+            let playlist = db::get_playlist(&state.db.lock(), playlist_id)?;
+            let Some(playlist) = playlist else {
+                return Ok(false);
+            };
+            Ok(first_playable_item(&state.db, &playlist)?.is_some_and(|(_, span)| span))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn monitor_apply_wallpaper(
     app: AppHandle,
@@ -979,16 +1174,46 @@ pub async fn monitor_apply_wallpaper(
     photo: State<'_, PhotoServiceState>,
     monitor_id: String,
     source: WallpaperSource,
+    retry_wallpaper_id: Option<String>,
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
-    let ticket = take_apply_ticket(&monitor_id);
+    // A retry follows the runtime that failed. The first playlist entry may
+    // have a different span policy (for example, a scene before a video).
+    let retry = retry_wallpaper_id.filter(|_| matches!(source, WallpaperSource::Playlist { .. }));
+    let spanning =
+        state.host.span_source_id().is_some() && (retry.is_some() || uses_span(&state, &source)?);
+    let monitor_id = state.host.route_apply(&monitor_id, spanning);
+    // A stale error card cannot cancel an already queued Next, Stop or
+    // source change. A retry only reloads the item if it still owns the display.
+    let ticket = if retry.is_some() {
+        *watch_apply(&monitor_id).borrow()
+    } else {
+        take_apply_ticket(&monitor_id)
+    };
     {
         let _apply = lock_monitor_apply(&monitor_id).await;
         // A newer click arrived while this one waited behind a slower apply.
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
-        apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        if let Some(id) = retry {
+            // Recheck under the display lock. A slow retry must not undo a
+            // newer Next or switch. persist_source also checks membership.
+            if !state
+                .host
+                .monitor(&monitor_id)
+                .is_some_and(|rt| rt.source == source && rt.wallpaper_id.as_ref() == Some(&id))
+            {
+                return Err("The playlist item has already changed.".into());
+            }
+            show_library_wallpaper(&app, &state, &monitor_id, &id, source).await?;
+        } else {
+            apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        }
+        if !is_latest_apply(&monitor_id, ticket) {
+            return Ok(());
+        }
+        crate::commands::backup::forget_pending_display(&state.db.lock(), &monitor_id);
     }
     // The scheduler restarts this monitor's timer (and playlist position) from now.
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
@@ -1101,10 +1326,77 @@ mod tests {
     #[test]
     fn only_the_newest_queued_apply_runs() {
         let first = take_apply_ticket("TEST-APPLY");
+        let mut watch = watch_apply("TEST-APPLY");
+        assert!(!watch.has_changed().unwrap());
         let second = take_apply_ticket("TEST-APPLY");
+        assert!(watch.has_changed().unwrap());
+        assert_eq!(*watch.borrow_and_update(), second);
         assert!(!is_latest_apply("TEST-APPLY", first));
         assert!(is_latest_apply("TEST-APPLY", second));
         assert!(!is_latest_apply("TEST-OTHER", 0));
+    }
+
+    #[test]
+    fn offline_playlists_skip_a_missing_project_and_a_deleted_source_cannot_be_restored() {
+        let conn = parking_lot::Mutex::new(crate::state::test_db());
+        conn.lock().execute(
+            "INSERT INTO wallpaper_configs (wallpaper_id, title, wallpaper_type, install_dir, updated_at)
+             VALUES ('offline', 'T', 'web', 'missing-linked-test-folder', 1)", [],
+        ).unwrap();
+        let playlist = db::save_playlist(
+            &conn.lock(),
+            Playlist {
+                playlist_id: "mixed".into(),
+                name: "Mixed".into(),
+                mode: crate::models::PlaylistMode::Mixed,
+                interval_seconds: 0,
+                items: vec![
+                    PlaylistItem::Workshop {
+                        wallpaper_id: "offline".into(),
+                    },
+                    PlaylistItem::PhotoApiDraw,
+                ],
+                transition: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            first_playable_item(&conn, &playlist).unwrap(),
+            Some((1, true))
+        );
+        let source = WallpaperSource::Playlist {
+            playlist_id: playlist.playlist_id.clone(),
+        };
+        assert!(persist_source(&conn.lock(), "m", &source, Some("removed")).is_err());
+        persist_source(&conn.lock(), "m", &source, None).unwrap();
+        db::delete_playlist(&conn.lock(), &playlist.playlist_id).unwrap();
+        assert!(persist_source(&conn.lock(), "m", &source, None).is_err());
+        assert_eq!(
+            db::monitor_sources(&conn.lock()).unwrap()["m"],
+            WallpaperSource::PhotoApi
+        );
+        assert!(db::get_wallpaper(&conn.lock(), "offline")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn matching_display_names_do_not_reassign_a_remaining_panel() {
+        let names = [Some("Studio".into()), Some("Studio".into())];
+        let ids = [Some("MAC-a".into()), Some("MAC-b".into())];
+        assert_eq!(
+            panel_id_candidates(&names, &ids),
+            vec![
+                ("Studio".into(), "MAC-a".into()),
+                ("Studio".into(), "MAC-b".into())
+            ]
+        );
+        assert_eq!(assign_monitor_ids(&ids[1..]), ["MAC-b"]);
+        let reversed = [ids[1].clone(), ids[0].clone()];
+        assert_eq!(assign_monitor_ids(&reversed), ["MAC-b", "MAC-a"]);
+        assert!(panel_id_candidates(&names, &names).is_empty());
+        assert!(panel_id_candidates(&[None, None], &ids).is_empty());
+        assert!(panel_id_candidates(&names, &[ids[0].clone(), ids[0].clone()]).is_empty());
     }
 
     #[test]

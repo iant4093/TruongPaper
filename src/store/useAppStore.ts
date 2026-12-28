@@ -27,6 +27,7 @@ import type {
 } from '../types/ipc';
 import { CancelledError, confirmAction, toast } from './feedback';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
+import { removeWallpaperFromDrafts } from './playlistDrafts';
 
 export interface SteamDownloadProgress {
   workshopId: string;
@@ -81,10 +82,12 @@ export interface AppState {
   publicCatalog: PublicCatalogAlbum[];
   savedAlbums: SavedAlbum[];
   wallpapers: WallpaperItem[];
+  removingWallpaperIds: string[];
   /** False until the first `refreshAll` finishes. */
   loaded: boolean;
   /** The last `refreshAll` failed (cleared by the next success). */
   loadFailed: boolean;
+  studioVisible: boolean;
   monitors: MonitorInfo[];
   selectedMonitorId: string | null;
   selectedWallpaperId: string | null;
@@ -168,7 +171,11 @@ export interface AppState {
   selectPlaylist: (playlistId: string) => void;
   /** Next photo or next playlist item on a display. */
   playbackNext: (monitorId: string) => Promise<void>;
-  applyMonitorSource: (monitorId: string, source: WallpaperSource) => Promise<void>;
+  applyMonitorSource: (
+    monitorId: string,
+    source: WallpaperSource,
+    retryWallpaperId?: string | null,
+  ) => Promise<void>;
   /** Asks before an Application wallpaper first runs (or after its program changed). False when declined. */
   approveApplication: (wallpaperId: string) => Promise<boolean>;
   updateWallpaperProperty: (
@@ -242,6 +249,16 @@ function readSelectedMonitor(): string | null {
   return typeof stored === 'string' ? stored : null;
 }
 
+function publishMonitor(monitorId: string | null) {
+  if (!monitorId) return; // Preserve the saved choice during a temporary disconnect.
+  writeJson(SELECTED_MONITOR_KEY, monitorId);
+  try {
+    void emit(SELECTED_MONITOR_EVENT, { monitorId }).catch(() => {});
+  } catch {
+    // Browser preview has no native listener.
+  }
+}
+
 /** `listed` items that `current` lacks are appended; items already shown keep their local edits. */
 export function mergeNewWallpapers(
   current: WallpaperItem[],
@@ -250,6 +267,70 @@ export function mergeNewWallpapers(
   const known = new Set(current.map((w) => w.wallpaperId));
   const added = listed.filter((w) => !known.has(w.wallpaperId));
   return added.length > 0 ? [...current, ...added] : current;
+}
+
+/** A scan is a complete snapshot. Keep edits and arrivals made during the scan. */
+export function reconcileLibrary(
+  before: WallpaperItem[],
+  current: WallpaperItem[],
+  listed: WallpaperItem[],
+  writing: ReadonlySet<string> = new Set(),
+): WallpaperItem[] {
+  const start = new Map(before.map((w) => [w.wallpaperId, w]));
+  const live = new Map(current.map((w) => [w.wallpaperId, w]));
+  const result: WallpaperItem[] = [];
+  for (const fresh of listed) {
+    const id = fresh.wallpaperId;
+    const local = live.get(id);
+    if (!local) {
+      if (!start.has(id)) result.push(fresh); // Deleted while the scan ran.
+      continue;
+    }
+    live.delete(id);
+    const previous = start.get(id);
+    if (!previous || local.projectJson !== previous.projectJson) {
+      result.push(local);
+      continue;
+    }
+    const keep = writing.has(id) || writingWallpaper(id);
+    result.push({
+      ...fresh,
+      userProperties:
+        keep || previous.userProperties !== local.userProperties
+          ? local.userProperties
+          : fresh.userProperties,
+      adjustments:
+        keep || previous.adjustments !== local.adjustments ? local.adjustments : fresh.adjustments,
+      isFavorite: previous.isFavorite !== local.isFavorite ? local.isFavorite : fresh.isFavorite,
+    });
+  }
+  for (const item of live.values()) {
+    if (
+      !start.has(item.wallpaperId) ||
+      item.projectJson !== start.get(item.wallpaperId)?.projectJson
+    )
+      result.push(item);
+  }
+  return result;
+}
+
+function writingWallpaper(id: string) {
+  return (
+    wallpaperWrites.hasUnsettled(`prop:${id}:`) ||
+    wallpaperWrites.hasUnsettled(adjustmentWriteKey(id))
+  );
+}
+
+function installedDownloads(
+  downloads: Record<string, SteamDownloadProgress>,
+  items: WallpaperItem[],
+) {
+  const installed = new Set(items.map((w) => w.workshopId));
+  return Object.fromEntries(
+    Object.entries(downloads).filter(
+      ([id, progress]) => progress.state !== 'completed' || installed.has(id),
+    ),
+  );
 }
 
 export const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -452,8 +533,10 @@ export const useAppStore = create<AppState>((set, get) => {
     publicCatalog: [],
     savedAlbums: [],
     wallpapers: [],
+    removingWallpaperIds: [],
     loaded: false,
     loadFailed: false,
+    studioVisible: true,
     monitors: [],
     selectedMonitorId: readSelectedMonitor(),
     selectedWallpaperId: null,
@@ -495,6 +578,9 @@ export const useAppStore = create<AppState>((set, get) => {
     refreshAll: async (options) => {
       try {
         await loadAll(options?.light ?? false);
+        // The tray menu and global Next shortcut use a native in-memory selection.
+        // Replay the display restored from storage even without a user click.
+        publishMonitor(get().selectedMonitorId);
         if (get().loadFailed) set({ loadFailed: false });
       } catch (error) {
         set({ loadFailed: true });
@@ -507,6 +593,7 @@ export const useAppStore = create<AppState>((set, get) => {
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
       ]);
+      const before = get().selectedMonitorId;
       set((state) => ({
         photoStatus,
         // A volume change still waiting to be sent wins over the value read just before it.
@@ -519,6 +606,7 @@ export const useAppStore = create<AppState>((set, get) => {
           ? state.selectedMonitorId
           : (monitors[0]?.monitorId ?? null),
       }));
+      if (before !== get().selectedMonitorId) publishMonitor(get().selectedMonitorId);
     },
 
     initAppListeners: async (options) => {
@@ -529,6 +617,9 @@ export const useAppStore = create<AppState>((set, get) => {
       };
 
       const subscriptions: Array<Promise<UnlistenFn>> = [
+        listen<boolean>('studio://visibility', ({ payload }) => set({ studioVisible: payload }), {
+          target: 'main',
+        }),
         listen<WallpaperChangedPayload>('wallpaper://changed', ({ payload }) => {
           const { monitorId, source, currentItem } = payload;
           const wallpaper = currentItem && 'wallpaperId' in currentItem ? currentItem : null;
@@ -536,7 +627,10 @@ export const useAppStore = create<AppState>((set, get) => {
           updateDisplay(() =>
             set((state) => ({
               wallpaperErrors: Object.fromEntries(
-                Object.entries(state.wallpaperErrors).filter(([id]) => id !== monitorId),
+                Object.entries(state.wallpaperErrors).filter(
+                  ([id, error]) =>
+                    id !== monitorId || (wallpaper && error.wallpaperId === wallpaper.wallpaperId),
+                ),
               ),
               monitors: state.monitors.map((m) =>
                 m.monitorId === monitorId
@@ -573,6 +667,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // A wallpaper loaded fine on that display, so its error card is stale.
         listen<WallpaperLoadedPayload>('wallpaper://loaded', ({ payload }) => {
           set((state) =>
+            state.wallpaperErrors[payload.monitorId]?.wallpaperId === payload.wallpaperId &&
             state.wallpaperErrors[payload.monitorId]
               ? {
                   wallpaperErrors: Object.fromEntries(
@@ -617,8 +712,12 @@ export const useAppStore = create<AppState>((set, get) => {
 
         // A display was plugged in, unplugged or resized: reload the display list.
         listen('monitors://changed', () => {
+          const previous = get().selectedMonitorId;
           void get()
             .refreshLive()
+            .then(() => {
+              if (get().selectedMonitorId === previous) publishMonitor(previous);
+            })
             .catch(() => {});
         }),
         listen<PhotoStatus>('photo-queue://updated', (event) => {
@@ -669,15 +768,25 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
           if (prog.state === 'completed') {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
-            void invoke<WallpaperItem[]>('library_list_wallpapers')
-              .then((listed) =>
-                set((state) => ({
-                  wallpapers: replaceWallpaper(
-                    mergeNewWallpapers(state.wallpapers, listed),
-                    listed,
-                    `workshop:${prog.workshopId}`,
-                  ),
-                })),
+            void Promise.all([
+              invoke<WallpaperItem[]>('library_list_wallpapers'),
+              invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
+            ])
+              .then(([listed, presets]) =>
+                set((state) => {
+                  const id = `workshop:${prog.workshopId}`;
+                  if (state.downloadsById[prog.workshopId]?.state !== 'completed') return state;
+                  return {
+                    wallpapers: replaceWallpaper(
+                      mergeNewWallpapers(state.wallpapers, listed),
+                      listed,
+                      id,
+                    ),
+                    presetsByWallpaper: presets?.[id]
+                      ? { ...state.presetsByWallpaper, [id]: presets[id] }
+                      : state.presetsByWallpaper,
+                  };
+                }),
               )
               .catch(() => {});
           }
@@ -858,8 +967,36 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     syncLocalSteamFolders: async () => {
+      const { wallpapers: before, presetsByWallpaper: previousPresets } = get();
+      const writing = new Set(before.map((w) => w.wallpaperId).filter(writingWallpaper));
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
-      set((state) => ({ wallpapers: mergeNewWallpapers(state.wallpapers, listed) }));
+      const presets = await invoke<Record<string, WallpaperPreset[]>>(
+        'wallpaper_list_presets',
+      ).catch(() => null);
+      set((state) => {
+        const wallpapers = reconcileLibrary(before, state.wallpapers, listed, writing);
+        // Returning Workshop items can restore more presets for an existing ID.
+        // Only saves made during this scan should override the backend's list.
+        const presetsByWallpaper = { ...state.presetsByWallpaper };
+        for (const [id, restored] of Object.entries(presets ?? {})) {
+          const current = presetsByWallpaper[id];
+          const previous = previousPresets[id];
+          if (!current && previous) continue; // deleted during the scan
+          const added = current?.filter((preset) => !previous?.includes(preset)) ?? [];
+          presetsByWallpaper[id] = [
+            ...restored.filter((preset) => !added.some((p) => p.presetId === preset.presetId)),
+            ...added,
+          ];
+        }
+        return {
+          presetsByWallpaper,
+          wallpapers,
+          selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
+            ? state.selectedWallpaperId
+            : null,
+          downloadsById: installedDownloads(state.downloadsById, wallpapers),
+        };
+      });
     },
 
     // --- GGNetwork availability & local import (self-contained) ---
@@ -890,22 +1027,49 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     deleteWallpaper: async (wallpaperId) => {
+      if (get().removingWallpaperIds.includes(wallpaperId))
+        throw new Error('Removal already in progress');
+      set((s) => ({ removingWallpaperIds: [...s.removingWallpaperIds, wallpaperId] }));
       try {
-        await invoke('library_delete_wallpaper', { wallpaperId });
+        const expectedRevision = get().wallpapers.find((w) => w.wallpaperId === wallpaperId)
+          ?.projectJson?.truongpaper?.revision;
+        await invoke('library_delete_wallpaper', {
+          wallpaperId,
+          ...(expectedRevision ? { expectedRevision } : {}),
+        });
+        removeWallpaperFromDrafts(wallpaperId);
+        set((state) => {
+          const removed = state.wallpapers.find((w) => w.wallpaperId === wallpaperId);
+          const downloadsById = { ...state.downloadsById };
+          if (removed?.workshopId && downloadsById[removed.workshopId]?.state === 'completed')
+            delete downloadsById[removed.workshopId];
+          const presetsByWallpaper = { ...state.presetsByWallpaper };
+          delete presetsByWallpaper[wallpaperId];
+          return {
+            downloadsById,
+            presetsByWallpaper,
+            wallpapers: state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId),
+            playlists: state.playlists.map((p) => {
+              const items = p.items.filter(
+                (i) => i.kind !== 'workshop' || i.wallpaperId !== wallpaperId,
+              );
+              return p.items.length === items.length ? p : { ...p, items };
+            }),
+            selectedWallpaperId:
+              state.selectedWallpaperId === wallpaperId ? null : state.selectedWallpaperId,
+          };
+        });
       } catch (error) {
-        // The library entry can be gone even when its files could not be deleted (locked on
-        // Windows): reload the list so no card is left that cannot be removed again.
-        const wallpapers = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(
-          () => null,
-        );
-        if (wallpapers) set({ wallpapers });
+        const before = get().wallpapers;
+        const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        if (listed)
+          set((state) => ({ wallpapers: reconcileLibrary(before, state.wallpapers, listed) }));
         throw error;
+      } finally {
+        set((s) => ({
+          removingWallpaperIds: s.removingWallpaperIds.filter((id) => id !== wallpaperId),
+        }));
       }
-      set((state) => ({
-        wallpapers: state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId),
-        selectedWallpaperId:
-          state.selectedWallpaperId === wallpaperId ? null : state.selectedWallpaperId,
-      }));
     },
 
     setWallpaperFavorite: async (wallpaperId, favorite) => {
@@ -1026,14 +1190,8 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     selectMonitor: (monitorId) => {
-      if (monitorId === get().selectedMonitorId) return;
-      writeJson(SELECTED_MONITOR_KEY, monitorId);
       set({ selectedMonitorId: monitorId });
-      try {
-        void emit(SELECTED_MONITOR_EVENT, { monitorId }).catch(() => {});
-      } catch {
-        // No Tauri event bridge (plain browser): single window, nothing to sync.
-      }
+      publishMonitor(monitorId);
     },
     selectWallpaper: (wallpaperId) =>
       set({
@@ -1073,7 +1231,7 @@ export const useAppStore = create<AppState>((set, get) => {
       return ok;
     },
 
-    applyMonitorSource: async (monitorId, source) => {
+    applyMonitorSource: async (monitorId, source, retryWallpaperId) => {
       if (source.kind === 'workshop' && !(await get().approveApplication(source.wallpaperId))) {
         throw new CancelledError();
       }
@@ -1092,7 +1250,11 @@ export const useAppStore = create<AppState>((set, get) => {
         }));
       };
       try {
-        await invoke('monitor_apply_wallpaper', { monitorId, source });
+        await invoke('monitor_apply_wallpaper', {
+          monitorId,
+          source,
+          ...(source.kind === 'playlist' && retryWallpaperId ? { retryWallpaperId } : {}),
+        });
       } catch (error) {
         // A failed apply can still have changed a display; show what the backend has now.
         try {
@@ -1189,6 +1351,14 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     savePlaylist: async (playlist) => {
+      const { removingWallpaperIds } = get();
+      if (
+        playlist.items.some(
+          (item) => item.kind === 'workshop' && removingWallpaperIds.includes(item.wallpaperId),
+        )
+      ) {
+        throw new Error('Wait for wallpaper removal to finish before saving this playlist.');
+      }
       const saved = await invoke<Playlist>('playlist_save', { playlist });
       set((state) => ({
         playlists: [...state.playlists.filter((p) => p.playlistId !== saved.playlistId), saved],

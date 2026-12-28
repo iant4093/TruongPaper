@@ -89,7 +89,7 @@ fn data_layout(app: &tauri::App) -> Result<data_dir::Opened, Box<dyn std::error:
         vec![path.app_data_dir()?]
     };
     let local = path.app_local_data_dir()?;
-    Ok(data_dir::open(&home(), &old, &local, DB_FILE_NAME))
+    Ok(data_dir::open(&home(), &old, &local, DB_FILE_NAME)?)
 }
 
 /// TruongPaper's own folder: settings.json, data, cache and logs.
@@ -101,7 +101,7 @@ pub fn home() -> data_home::Home {
 /// wallpaper being copied into the library.
 async fn paper_busy_reason(app: tauri::AppHandle) -> Option<String> {
     let state = app.try_state::<AppState>()?;
-    if state.steam.running_count() > 0 {
+    if state.steam.is_busy() {
         return Some("A Steam Workshop download is running".into());
     }
     commands::library::imports_running().then(|| "A wallpaper is being imported".into())
@@ -113,6 +113,76 @@ pub(crate) async fn quit_busy_reason(app: tauri::AppHandle) -> Option<String> {
         return Some("An update is being installed".into());
     }
     paper_busy_reason(app).await
+}
+
+fn migrate_display_settings(
+    conn: &rusqlite::Connection,
+    settings: &mut truongpaper_core::AppSettings,
+    renames: &[(String, String)],
+) -> truongpaper_core::CoreResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut moved = commands::backup::migrate_pending_displays(&tx, renames)?;
+    moved += controls::migrate_monitor_ids(&tx, renames)?;
+    let mut next = settings.clone();
+    for (old, new) in renames.iter().filter(|(old, new)| old != new) {
+        if let Some(parts) = next.photo_caption_by_monitor.remove(old) {
+            next.photo_caption_by_monitor
+                .entry(new.clone())
+                .or_insert(parts);
+            moved += 1;
+        }
+    }
+    if next.photo_caption_by_monitor != settings.photo_caption_by_monitor {
+        state::persist_settings(&tx, &next)?;
+    }
+    #[cfg(target_os = "windows")]
+    truongpaper_core::set_setting(&tx, "monitor_ids_migrated", &true)?;
+    tx.commit()?;
+    *settings = next;
+    Ok(moved)
+}
+
+/// Resolve names before taking the settings or database lock. MacBooks can
+/// start away from the dock, so retry on a topology change before restoring it.
+fn sync_display_settings(
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> truongpaper_core::CoreResult<bool> {
+    if cfg!(target_os = "windows")
+        && truongpaper_core::get_setting::<bool>(&state.db.lock(), "monitor_ids_migrated")?
+            .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    let renames = controls::legacy_monitor_id_renames(app);
+    let mut settings = state.settings.lock();
+    let conn = state.db.lock();
+    #[cfg(target_os = "macos")]
+    let renames = controls::mac_monitor_renames(&conn, &renames, &settings)?;
+    let moved = migrate_display_settings(&conn, &mut settings, &renames)?;
+    if moved > 0 {
+        tracing::info!("moved {moved} per-display records to stable monitor ids");
+        state
+            .host
+            .set_overlay_prefs(photo_caption::CaptionSettings::from_settings(&settings));
+        #[cfg(target_os = "macos")]
+        {
+            let pause = controls::load_pause(&conn);
+            let volumes = controls::load_monitor_volumes(&conn);
+            for (_, id) in renames {
+                if let Some(paused) = pause.monitors.get(&id) {
+                    state.host.set_user_paused(Some(&id), *paused);
+                }
+                if let Some(volume) = volumes
+                    .get(&id)
+                    .and_then(|v| controls::validate_volume(*v).ok())
+                {
+                    state.host.set_monitor_volume(&id, volume);
+                }
+            }
+        }
+    }
+    Ok(moved > 0)
 }
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -129,6 +199,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     register_bundled_core_assets(app);
     let data_dir::Opened {
         layout,
+        legacy_roots,
         moved_from,
         error,
     } = data_layout(app)?;
@@ -161,16 +232,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             Ok(false) => {}
             Err(err) => tracing::warn!("could not keep the photo pool: {err}"),
         }
+    } else {
+        // Otherwise the next launch mistakes this new profile for an old All-photos install.
+        truongpaper_core::save_photo_filter(&conn, truongpaper_core::FilterMode::Featured, true)?;
     }
-    if let Some(old) = &moved_from {
-        match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
-            Ok(n) => tracing::info!(
-                "moved app data from {} to {} ({n} library paths updated)",
-                old.display(),
-                app_data_dir.display()
-            ),
-            Err(err) => tracing::warn!("could not update library paths after the move: {err}"),
-        }
+    match data_dir::repair_moved_paths(&conn, &legacy_roots, &app_data_dir) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("updated {n} paths after the profile move"),
+        Err(err) => tracing::warn!("will retry updating wallpaper paths next startup: {err}"),
     }
     clock.mark("database ready");
     let http = reqwest::Client::builder()
@@ -210,27 +279,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("photo cache default raised to 2 GB");
         }
     }
-    // Windows ids used to be GDI names (`\\.\DISPLAY5`); carry their data over to stable ids.
-    // Once only: a later run could otherwise move a disconnected monitor's old row onto a
-    // different monitor that inherited its GDI number.
-    if cfg!(target_os = "windows") {
-        let conn = state.db.lock();
-        let done = truongpaper_core::get_setting::<bool>(&conn, "monitor_ids_migrated")
-            .ok()
-            .flatten()
-            .unwrap_or(false);
-        if !done {
-            match controls::migrate_monitor_ids(&conn, &controls::legacy_monitor_id_renames()) {
-                Ok(n) => {
-                    if n > 0 {
-                        tracing::info!("moved {n} per-display records to stable monitor ids");
-                    }
-                    let _ = truongpaper_core::set_setting(&conn, "monitor_ids_migrated", &true);
-                }
-                Err(err) => {
-                    tracing::warn!("could not move per-display records to stable ids: {err}")
-                }
-            }
+    // Move legacy GDI numbers and macOS display names to physical display IDs.
+    // Never remap the saved data onto another panel that inherited the old name.
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        if let Err(err) = sync_display_settings(app.handle(), &state) {
+            tracing::warn!("could not move per-display records to stable ids: {err}");
         }
     }
     // Pause and display volumes survive restarts; restore them before any renderer starts.
@@ -455,6 +508,7 @@ pub fn run_with_setup(
         // --- Playlists; auto-updater and global settings ---
         commands::playlist::playlist_list,
         commands::playlist::playlist_save,
+        commands::playlist::playlist_import,
         commands::playlist::playlist_delete,
         commands::settings::settings_get,
         commands::settings::settings_update,
@@ -500,6 +554,47 @@ pub fn run_with_setup(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+
+    #[test]
+    fn moving_display_ids_includes_captions_and_respects_existing_preferences() {
+        use truongpaper_core::{AppSettings, PhotoCaptionParts};
+        let conn = crate::state::test_db();
+        let mut settings = AppSettings::default();
+        let album = PhotoCaptionParts {
+            album: true,
+            ..Default::default()
+        };
+        let exif = PhotoCaptionParts {
+            exif: true,
+            ..Default::default()
+        };
+        settings
+            .photo_caption_by_monitor
+            .insert("Old".into(), album);
+        settings
+            .photo_caption_by_monitor
+            .insert("Other".into(), album);
+        settings
+            .photo_caption_by_monitor
+            .insert("Kept".into(), exif);
+        super::migrate_display_settings(
+            &conn,
+            &mut settings,
+            &[
+                ("Old".into(), "Stable".into()),
+                ("Other".into(), "Kept".into()),
+            ],
+        )
+        .unwrap();
+        let saved = crate::state::load_settings(&conn);
+        assert_eq!(
+            saved.photo_caption_by_monitor,
+            settings.photo_caption_by_monitor
+        );
+        assert_eq!(saved.photo_caption_by_monitor.len(), 2);
+        assert_eq!(saved.photo_caption_by_monitor["Stable"], album);
+        assert_eq!(saved.photo_caption_by_monitor["Kept"], exif);
+    }
 
     /// Command names registered in `generate_handler!` above.
     fn registered_commands() -> BTreeSet<String> {

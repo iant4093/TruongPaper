@@ -3,7 +3,7 @@ import { Images, Search, X } from 'lucide-react';
 import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
 import {
-  WALLPAPER_TYPE_LABEL,
+  wallpaperTypeLabel,
   OFFLINE_NOTICE,
   offlinePhotosForDisplay,
   photoPreviewSrc,
@@ -69,7 +69,7 @@ function loadPrefs(): LibraryPrefs {
 /** Match against title, type (id and label) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
-  return [w.title, w.type, WALLPAPER_TYPE_LABEL[w.type], w.workshopId ?? ''].some((field) =>
+  return [w.title, w.type, wallpaperTypeLabel(w.type), w.workshopId ?? ''].some((field) =>
     field.toLowerCase().includes(search),
   );
 }
@@ -86,7 +86,7 @@ export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): Wallpape
     case 'type':
       return [...items].sort(
         (a, b) =>
-          WALLPAPER_TYPE_LABEL[a.type].localeCompare(WALLPAPER_TYPE_LABEL[b.type]) || byName(a, b),
+          wallpaperTypeLabel(a.type).localeCompare(wallpaperTypeLabel(b.type)) || byName(a, b),
       );
     default:
       return [...items].reverse();
@@ -476,12 +476,12 @@ export const AllWallpapersView: React.FC<{
               id={entry.id}
               title={entry.item.title}
               preview={wallpaperPreviewSrc(entry.item)}
-              kind={WALLPAPER_TYPE_LABEL[entry.item.type]}
+              kind={wallpaperTypeLabel(entry.item.type)}
               badge={entry.item.windowsOnly ? 'Windows only' : undefined}
               audioReactive={entry.item.audioReactive}
               favorite={!!entry.item.isFavorite}
               active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
-              canApply={canApply}
+              canApply={canApply && wallpaperTypeLabel(entry.item.type) !== 'Unsupported'}
               applying={applying === entry.id}
               tabIndex={cell.tabIndex}
               onApply={apply}

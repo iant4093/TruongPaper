@@ -1,7 +1,9 @@
 //! Studio, TruongPaper's main window: built from its `tauri.conf.json` entry on first open
 //! (`create: false`), so a login start never loads its web view, and the tray's own items.
 
-use tauri::{AppHandle, Listener, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Listener, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::tray::Item;
 
@@ -51,23 +53,36 @@ pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
     Some(window)
 }
 
+// WebView2 can report a visible document after its top-level window was
+// hidden. Tell Studio about successful native transitions as well.
+pub(crate) fn set_visible(window: &WebviewWindow, visible: bool) {
+    let result = if visible {
+        window.show()
+    } else {
+        window.hide()
+    };
+    if result.is_ok() {
+        let _ = window.emit_to(STUDIO_LABEL, "studio://visibility", visible);
+    }
+}
+
 /// Opens Studio without taking focus from what the user is doing.
 pub fn show_in_background(app: &AppHandle) {
     if let Some(window) = window(app) {
-        let _ = window.show();
+        set_visible(&window, true);
     }
 }
 
 const NEXT_ID: &str = "next_wallpaper";
-const PAUSE_ID: &str = "toggle_pause";
+const PAUSE_ID: &str = "pause_all";
+const RESUME_ID: &str = "resume_all";
 
-/// Label of the tray's pause item: resuming only when every connected display is paused (the
-/// condition `controls::toggle_pause_now` uses).
-pub fn pause_label(all_paused: bool) -> &'static str {
+// A menu that was already open at disconnect must still do exactly what its label says.
+fn pause_item(all_paused: bool) -> Item {
     if all_paused {
-        "Resume All Displays"
+        Item::new(RESUME_ID, "Resume All Displays")
     } else {
-        "Pause All Displays"
+        Item::new(PAUSE_ID, "Pause All Displays")
     }
 }
 
@@ -86,22 +101,44 @@ fn all_paused(app: &AppHandle) -> bool {
 fn tray_items(app: &AppHandle) -> Vec<Item> {
     vec![
         Item::new(NEXT_ID, "Next Wallpaper"),
-        Item::new(PAUSE_ID, pause_label(all_paused(app))),
+        pause_item(all_paused(app)),
     ]
 }
 
-/// The tray icon with Open, Next Wallpaper, Pause or Resume All Displays and Quit. Next and
-/// Pause run the same Rust handlers as the global hotkeys, so they work with Studio closed.
+/// The tray and global hotkeys share the same pause and Next commands, even with Studio closed.
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     crate::tray::setup(app, &tray_items(app), |app, id| match id {
         NEXT_ID => crate::controls::next_wallpaper(app),
-        PAUSE_ID => crate::controls::toggle_pause(app),
+        PAUSE_ID | RESUME_ID => {
+            let paused = id == PAUSE_ID;
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Some(state) = app.try_state::<crate::AppState>() {
+                    if let Err(error) =
+                        crate::commands::monitor::apply_user_pause(&app, &state, None, paused)
+                    {
+                        tracing::warn!("tray pause: {error}");
+                    }
+                }
+            });
+        }
         _ => {}
     })?;
-    let handle = app.clone();
-    app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
-        let _ = crate::tray::set_items(&handle, &tray_items(&handle));
-    });
+    for event in [
+        crate::models::EVENT_PLAYBACK_PAUSE_CHANGED,
+        crate::desktop_host::EVENT_MONITORS_CHANGED,
+    ] {
+        let handle = app.clone();
+        app.listen(event, move |_| {
+            // Do not wait for a main-thread display query from a Tauri event callback.
+            let app = handle.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                static REFRESH: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+                let _refresh = REFRESH.lock();
+                let _ = crate::tray::set_items(&app, &tray_items(&app));
+            });
+        });
+    }
     Ok(())
 }
 
@@ -110,8 +147,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pause_item_says_all_displays() {
-        assert_eq!(pause_label(false), "Pause All Displays");
-        assert_eq!(pause_label(true), "Resume All Displays");
+    fn tray_pause_action_stays_bound_to_the_label_when_a_playing_display_disconnects() {
+        let host = crate::host::WallpaperHost::new();
+        host.set_user_paused(Some("A"), true);
+        let open_menu = pause_item(host.user_paused("A") && host.user_paused("B"));
+        assert_eq!(open_menu.label, "Pause All Displays");
+        let rebuilt = pause_item(host.user_paused("A"));
+        assert_eq!(rebuilt.label, "Resume All Displays");
+        assert_eq!(rebuilt.id, RESUME_ID);
+        host.set_user_paused(None, open_menu.id == PAUSE_ID);
+        assert!(host.user_paused("A"));
+        host.set_user_paused(None, rebuilt.id == PAUSE_ID);
+        assert!(!host.user_paused("A"));
     }
 }

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Listener, Manager};
 use truongpaper_lib::{error_log, home};
 
+#[path = "support/library.rs"]
+mod library;
 #[path = "support/photography.rs"]
 mod photography;
 
@@ -84,7 +86,10 @@ fn prepare(root: &Path) {
         json!({"title":"CI Twilight","type":"scene","file":"scene.json"}).to_string(),
     )
     .unwrap();
-    fs::write(scene.join("scene.json"), json!({"general":{"orthogonalprojection":{"width":1280,"height":720}},"objects":[{"id":1,"name":"Greeting","origin":"640 360 0","size":"700 150","text":"Twilight","pointsize":48,"color":"1 1 1"}]}).to_string()).unwrap();
+    fs::write(scene.join("scene.json"), json!({"general":{"orthogonalprojection":{"width":1280,"height":720}},"objects":[
+        {"id":1,"name":"Greeting","origin":"640 360 0","size":"700 150","text":"Twilight","pointsize":48,"color":"1 1 1"},
+        {"id":2,"name":"Unlit solid","origin":"300 300 0","size":"100 100","image":"models/util/solidlayer.json","color":"1 1 1","brightness":0}
+    ]}).to_string()).unwrap();
 }
 
 fn saved_fixture(title: &str) -> (PathBuf, Value) {
@@ -116,6 +121,50 @@ fn remove_fixture() {
 fn fixture_step(app: &AppHandle, step: &str) {
     if step.starts_with("photo-") {
         photography::check(app, step);
+    } else if step == "creator-copy-cleaned" {
+        let local = home().data().join("wallpapers/local");
+        let abandoned = || {
+            fs::read_dir(&local).unwrap().flatten().any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("creator-")
+                    && !entry.path().join("creator.json").is_file()
+                    && fs::read_dir(entry.path().join("assets"))
+                        .is_ok_and(|mut media| media.next().is_some())
+            })
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while abandoned() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!abandoned(), "Duplicate left unpublished media on disk");
+    } else if step == "creator-undo-retained" || step == "creator-quit-cleaned" {
+        let before = step == "creator-undo-retained";
+        let (dir, doc) = saved_fixture(if before {
+            "Recovery fixture"
+        } else {
+            "Recovered paint"
+        });
+        let assets = dir.join("assets");
+        let expected = if before { 2 } else { 1 };
+        let count = || fs::read_dir(&assets).unwrap().count();
+        let until = Instant::now() + Duration::from_secs(5);
+        while count() != expected && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(count(), expected);
+        assert!(assets
+            .join(doc["layers"][0]["asset"].as_str().unwrap())
+            .is_file());
+    } else if step.starts_with("creator-fps-") || step.starts_with("creator-rate-") {
+        check_creator_player(app, step);
+    } else if step.starts_with("creator-audio-") {
+        let state = app.state::<truongpaper_lib::AppState>();
+        let (dir, _) = saved_fixture("Live sample");
+        let id = format!("local:{}", dir.file_name().unwrap().to_string_lossy());
+        let monitors = state.host.monitors_showing(&id);
+        assert!(!monitors.is_empty());
+        for (_, runtime) in monitors {
+            assert_eq!(runtime.audio_reactive, step == "creator-audio-on");
+        }
     } else if step == "stale-player" {
         let (dir, _) = saved_fixture("Live sample");
         // Like a pre-2.1 player, this portable copy treats every key as a full pose.
@@ -136,8 +185,8 @@ window.__truongpaper_creator_update = (doc, props) => {
         fs::write(path, old).unwrap();
     } else {
         let (dir, doc) = saved_fixture("Independent portable copy");
-        let index = dir.join("index.html");
-        let backup = dir.join("previous.html");
+        let manifest = dir.join("project.json");
+        let backup = dir.join("previous.json");
         let assets = dir.join("assets");
         let count = || fs::read_dir(&assets).unwrap().count();
         assert!(assets
@@ -146,11 +195,46 @@ window.__truongpaper_creator_update = (doc, props) => {
         match step {
             "block-save" => {
                 assert_eq!(count(), 1);
-                // An empty directory in the target's place forces a real persist error.
-                fs::rename(&index, backup).unwrap();
-                fs::create_dir(index).unwrap();
+                // Fail the *last* replacement, after the page and editable document.
+                for name in ["index.html", "creator.json", "preview.jpg"] {
+                    fs::copy(dir.join(name), dir.join(format!("{name}.before"))).unwrap();
+                }
+                fs::rename(&manifest, backup).unwrap();
+                fs::create_dir(manifest).unwrap();
             }
             "check-cancel" => assert_eq!(count(), 2),
+            "creator-unblock" => {
+                for name in ["index.html", "creator.json", "preview.jpg"] {
+                    let previous = dir.join(format!("{name}.before"));
+                    assert!(
+                        fs::read(dir.join(name)).unwrap() == fs::read(&previous).unwrap(),
+                        "{name} changed on failure"
+                    );
+                    fs::remove_file(previous).unwrap();
+                }
+                fs::remove_dir(&manifest).unwrap();
+                fs::rename(backup, manifest).unwrap();
+            }
+            "creator-empty-media" => {
+                let file = assets.join(doc["layers"][0]["asset"].as_str().unwrap());
+                assert_eq!(
+                    file.canonicalize().unwrap().parent(),
+                    Some(assets.canonicalize().unwrap().as_path())
+                );
+                fs::write(file, []).unwrap();
+            }
+            "creator-solo-thumbnail" => {
+                let img = image::open(dir.join("preview.jpg")).unwrap().to_rgb8();
+                let pixel = img.get_pixel(img.width() / 2, img.height() / 2);
+                assert!(
+                    pixel
+                        .0
+                        .into_iter()
+                        .zip([16, 21, 33])
+                        .all(|(c, k)| c.abs_diff(k) < 7),
+                    "Expected the full hidden-layer background, got {pixel:?}"
+                );
+            }
             "check-discard" => {
                 let until = Instant::now() + Duration::from_secs(5);
                 while count() != 1 && Instant::now() < until {
@@ -160,8 +244,6 @@ window.__truongpaper_creator_update = (doc, props) => {
                 assert!(assets
                     .join(doc["layers"][0]["asset"].as_str().unwrap())
                     .is_file());
-                fs::remove_dir(&index).unwrap();
-                fs::rename(backup, index).unwrap();
             }
             _ => unreachable!(),
         }
@@ -170,6 +252,74 @@ window.__truongpaper_creator_update = (doc, props) => {
         .unwrap()
         .eval(format!("window.__fixtureStep='{step}'"))
         .unwrap();
+}
+
+// Observe one real, off-document Creator video in the disposable CI player.
+// Neither the fixture nor the observation hooks enter the packaged app.
+fn check_creator_player(app: &AppHandle, step: &str) {
+    let assertion = match step {
+        "creator-fps-30" => "window.__truongpaper_fps_limit === 30",
+        "creator-fps-60" => "window.__truongpaper_fps_limit === 60",
+        "creator-rate-watch" => {
+            r#"(() => {
+            if (window.__ciRate) return true;
+            const media = HTMLMediaElement.prototype;
+            const play = media.play;
+            const adjust = window.__truongpaper_apply_web_adjustments;
+            if (!adjust) return false;
+            const watch = window.__ciRate = { play, adjust };
+            media.play = function(...args) {
+                if (this.tagName === 'VIDEO' && !this.isConnected) watch.video = this;
+                return play.apply(this, args);
+            };
+            window.__truongpaper_apply_web_adjustments = function(a) {
+                watch.speed = a.playbackSpeed;
+                return adjust(a);
+            };
+            return true;
+        })()"#
+        }
+        "creator-rate-set" => "window.__ciRate?.speed === 2",
+        "creator-rate-playing" => {
+            "window.__ciRate?.video?.playbackRate === 2 && !window.__ciRate.video.paused"
+        }
+        "creator-rate-paused" => "window.__ciRate?.video?.paused === true",
+        "creator-rate-changed" => "window.__ciRate?.speed === 1.5",
+        "creator-rate-resumed" => {
+            r#"(() => {
+            const watch = window.__ciRate;
+            if (!watch?.video || watch.video.paused || watch.video.playbackRate !== 1.5) return false;
+            HTMLMediaElement.prototype.play = watch.play;
+            window.__truongpaper_apply_web_adjustments = watch.adjust;
+            delete window.__ciRate;
+            return true;
+        })()"#
+        }
+        _ => unreachable!(),
+    };
+    let probe = format!("window.__truongpaper_creator_update && ({assertion}) ? 1 : 0");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        for (label, window) in app.webview_windows() {
+            if !label.starts_with("wallpaper-") {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            if window
+                .eval_with_callback(&probe, move |value| {
+                    let _ = tx.send(value);
+                })
+                .is_ok()
+                && rx
+                    .recv_timeout(Duration::from_millis(900))
+                    .is_ok_and(|v| v.trim_matches('"') == "1")
+            {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("Creator desktop check did not pass: {step}");
 }
 
 // Sample the actual wallpaper webview. No test API is installed in wallpaper
@@ -238,13 +388,69 @@ fn check_desktop(app: &AppHandle, expected: &str, mode: &str) {
     std::process::exit(1);
 }
 
+/// Exercise the decoder used for embedded scene textures, separately from
+/// playback in the editor and the desktop video webview. No encoder required.
+#[cfg(any(windows, target_os = "macos"))]
+fn check_native_video(path: &Path) {
+    #[cfg(target_os = "macos")]
+    use truongpaper_platform::mac_video::MacVideoDecoder as Decoder;
+    #[cfg(windows)]
+    use truongpaper_platform::win_video::WinVideoDecoder as Decoder;
+
+    let mut decoder = Decoder::open(path).expect("open silent test video");
+    assert!(decoder.is_paused());
+    decoder.set_muted(true);
+    decoder.play();
+    let mut pixels = Vec::new();
+    let mut first = None::<[u8; 3]>;
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        if let Some((w, h, stride)) = decoder.copy_latest_bgra_frame_into(&mut pixels) {
+            assert_eq!((w, h), (96, 54));
+            let start = 27 * stride + 48 * 4;
+            let color: [u8; 3] = pixels[start..start + 3].try_into().unwrap();
+            if let Some(previous) = first {
+                if previous.iter().zip(color).any(|(a, b)| a.abs_diff(b) > 80) {
+                    decoder.pause();
+                    assert!(decoder.is_paused());
+                    println!(
+                        "Creator E2E native H.264 playback changed pixels {previous:?} → {color:?}"
+                    );
+                    return;
+                }
+            } else {
+                // Prime a still, then request another frame at a different playback rate.
+                decoder.pause();
+                decoder.set_rate(1.5);
+                assert_eq!(decoder.rate(), 1.5);
+                decoder.play();
+                first = Some(color);
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    #[cfg(windows)]
+    eprintln!("Media Foundation status {:?}", decoder.status());
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "AVFoundation status {:?} {:?}",
+        decoder.item_status(),
+        decoder.item_error()
+    );
+    panic!("native video never changed color, first frame {first:?}");
+}
+
 fn drive(app: AppHandle, root: PathBuf, phase: String) {
+    #[cfg(any(windows, target_os = "macos"))]
+    if phase == "edit" {
+        check_native_video(&root.join("Motion.mp4"));
+    }
     let (tx, rx) = mpsc::channel();
     app.listen("creator-test", move |event| {
         let data: Value = serde_json::from_str(event.payload()).unwrap();
         let _ = tx.send(data);
     });
-    let info = json!({"phase":phase,"large":root.join("Large.png")});
+    let info = json!({"phase":phase,"large":root.join("Large.png"),"paths":library::files(&root)});
     let script=format!("if (document.querySelector('nav') && !window.__creatorTestStarted) {{ window.__creatorTestStarted = true; ({})({info}); }}",include_str!("../../scripts/verify-studio.js").trim().trim_end_matches(';'));
     let deadline = Instant::now() + Duration::from_secs(240);
     let mut started = false;
@@ -273,6 +479,8 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                     mode @ ("pixel" | "silence" | "bass") => {
                         check_desktop(&app, message["detail"].as_str().unwrap(), mode)
                     }
+                    step if step.starts_with("library-") => library::step(&app, &root, step),
+                    step if step.starts_with("creator-") => fixture_step(&app, step),
                     step @ ("block-save" | "check-cancel" | "check-discard" | "stale-player"
                     | "photo-system" | "photo-presented" | "photo-restore") => {
                         fixture_step(&app, step)
@@ -282,7 +490,7 @@ fn drive(app: AppHandle, root: PathBuf, phase: String) {
                         thread::sleep(Duration::from_millis(275));
                         std::process::exit(0);
                     }
-                    "done" if phase.starts_with("photos") => {
+                    "done" if phase.starts_with("photos") || phase.starts_with("library") => {
                         app.exit(0);
                         return;
                     }
@@ -330,10 +538,19 @@ fn main() {
     let phase = std::env::args().nth(1).unwrap();
     assert!(matches!(
         phase.as_str(),
-        "edit" | "recover" | "photos" | "photos-reopen"
+        "edit"
+            | "recover"
+            | "photos"
+            | "photos-reopen"
+            | "photos-resume"
+            | "library"
+            | "library-reopen"
     ));
     let photos = phase.starts_with("photos");
-    let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join(if photos {
+    let library = phase.starts_with("library");
+    let root = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join(if library {
+        "Library integration"
+    } else if photos {
         "Photography integration"
     } else {
         "Creator integration"
@@ -352,6 +569,7 @@ fn main() {
     match phase.as_str() {
         "edit" => prepare(&root),
         "recover" => remove_fixture(),
+        "library" => library::prepare(&root),
         "photos" => photography::prepare(),
         _ => {}
     }
@@ -365,7 +583,7 @@ fn main() {
         std::process::exit(1);
     });
     truongpaper_lib::run_with_setup(log, move |app| {
-        if photos {
+        if photos || library {
             // Exercise normal offline cache behavior without depending on network or catalog changes.
             app.state::<truongpaper_lib::commands::photo::PhotoServiceState>()
                 .limiter
@@ -382,6 +600,14 @@ fn main() {
                 .build(),
         )
         .unwrap();
-        thread::spawn(move || drive(app, root, phase));
+        thread::spawn(move || {
+            // A failed native assertion should fail the runner immediately.
+            // Otherwise Studio's event loop waits for the 270-second watchdog.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(app, root, phase)))
+                .is_err()
+            {
+                std::process::exit(1);
+            }
+        });
     });
 }

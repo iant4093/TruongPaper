@@ -98,6 +98,21 @@ function renderInspector(values: Record<string, string | number | boolean>) {
 }
 
 describe('<PropertyInspector />', () => {
+  it('does not offer audio or speed controls for external Application wallpapers', () => {
+    render(
+      <PropertyInspector
+        wallpaperId="workshop:app"
+        project={{ ...project, type: 'application', file: 'program.exe' }}
+        values={{}}
+        adjustments={adjustments}
+        onPropertyChange={vi.fn()}
+        onAdjustmentChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Windows volume mixer/)).toBeTruthy();
+    expect(screen.queryByText('Master Volume')).toBeNull();
+    expect(screen.queryByText(/Playback Speed/i)).toBeNull();
+  });
   it('renders localized, ordered controls and hides properties whose condition is false', () => {
     renderInspector({ enable_rain: true, mode: 0 });
     expect(screen.getByText('Weather')).toBeTruthy(); // HTML stripped from group label

@@ -258,7 +258,15 @@ async function test() {
   await button(title)
     .locator('img')
     .evaluate((img) => img.decode());
-  await click(title);
+  await button(title).evaluate(async (project) => {
+    const current = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent.trim() === 'Current wallpaper',
+    );
+    project.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (!current.disabled && !document.querySelector('.cr-editor'))
+      throw Error('Current wallpaper still interactive while opening a project');
+  });
   await verifyInk(app, true);
   const item = (await ipc('library_list_wallpapers')).find((w) => w.title === title);
   assert.ok(item?.wallpaperId);
@@ -354,6 +362,7 @@ async function test() {
       {
         name: 'Caption',
         origin: '500 200 0',
+        brightness: 0,
         size: '260 100',
         text: 'Twilight',
         alpha: { value: 0.5, script: 'export function update(v){return v;}' },
@@ -371,6 +380,40 @@ async function test() {
   assert.deepEqual(await readdir(assets), [project.layers[2].asset]);
   assert.deepEqual(await readFile(movie), clip);
   console.log('Removed unused project media and preserved the original');
+  // Let Studio release its view while the wallpaper keeps running. A second
+  // launch must reach the original process and rebuild a responsive gallery.
+  await app.locator('.cr-gallery').waitFor();
+  const visible = () => ipc('plugin:window|is_visible', { label: 'main' });
+  assert.equal(await visible(), true, 'Studio was hidden before clicking Close');
+  await click('Close window');
+  const hideDeadline = Date.now() + 7000;
+  while (await visible()) {
+    assert.ok(Date.now() < hideDeadline, 'The native Studio window never hid');
+    await delay(100);
+  }
+  console.log(
+    'Native Studio hidden, document state',
+    await app.evaluate(() => document.visibilityState),
+  );
+  const dormantDeadline = Date.now() + 40000;
+  while (await app.evaluate(() => !!document.querySelector('.cr-gallery'))) {
+    assert.ok(Date.now() < dormantDeadline, 'Hidden Studio did not release the gallery');
+    await delay(250);
+  }
+  assert.equal(await visible(), false, 'Studio reopened before the second launch');
+  console.log('Verified hidden Studio unmounted the gallery before relaunch');
+  execFileSync(join(process.env.LOCALAPPDATA, 'TruongPaper', 'truongpaper.exe'), [], {
+    timeout: 12000,
+    windowsHide: true,
+  });
+  await app.waitForFunction(() => !document.hidden && document.querySelector('.cr-gallery'));
+  assert.equal(await visible(), true, 'Second launch did not restore the native window');
+  assert.ok((await ipc('monitors_list')).some((m) => m.activeWallpaperId === wallpaperId));
+  await onDesktop(true);
+  await click('Library');
+  await app.getByRole('searchbox', { name: 'Search library' }).waitFor();
+  console.log('The running wallpaper survived dormant Studio and a second launch');
+
   // Reload Studio to refresh its Library with the item imported via native IPC.
   await app.reload();
   await click('Creator');
@@ -390,6 +433,7 @@ async function test() {
   assert.ok(converted);
   const edited = await ipc('creator_open', { wallpaperId: converted.wallpaperId, copy: false });
   assert.equal(edited.project.layers[0].text, 'Dusk');
+  assert.equal(edited.project.layers[0].color, '#000000');
   assert.equal(await readFile(join(scene, 'scene.json'), 'utf8'), source);
   console.log('Scene compatibility report and safe copy passed');
   assert.deepEqual(problems, []);

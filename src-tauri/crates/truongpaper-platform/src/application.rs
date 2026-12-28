@@ -275,6 +275,7 @@ mod imp {
         suspended: AtomicBool,
         /// A re-attach was requested while suspended (or Explorer was not ready); done on resume.
         reattach_pending: AtomicBool,
+        searching: AtomicBool,
         /// Serializes attach passes.
         attach_lock: Mutex<()>,
     }
@@ -316,6 +317,7 @@ mod imp {
                 return false;
             }
             let Some(hwnd) = self.current_window() else {
+                self.reattach_pending.store(true, Ordering::Release);
                 return false;
             };
             let rect = *self.rect.lock();
@@ -364,6 +366,46 @@ mod imp {
         }
     }
 
+    /// Start and resume use the same discovery loop. A slow GUI process may not have
+    /// created a window when first resumed. Keep polling off the bridge and only allow
+    /// one search at a time, including when Explorer replaces the desktop.
+    fn discover(shared: &Arc<Shared>, retry: bool) {
+        if shared.searching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let worker = Arc::clone(shared);
+        let result = std::thread::Builder::new()
+            .name("truongpaper-app-discovery".into())
+            .spawn(move || {
+                let s = &worker;
+                let deadline = Instant::now() + WINDOW_SEARCH_TIMEOUT;
+                while !s.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+                    if s.suspended.load(Ordering::Acquire) {
+                        s.reattach_pending.store(true, Ordering::Release);
+                        break;
+                    }
+                    // Only an initial start, resume or explicit reattach needs quick retries.
+                    // Periodic health checks make one attempt each for a windowless process.
+                    if s.attach() || !retry {
+                        break;
+                    }
+                    std::thread::sleep(WINDOW_POLL);
+                }
+                s.searching.store(false, Ordering::Release);
+                if retry && !s.stopped.load(Ordering::Acquire) && Instant::now() >= deadline {
+                    tracing::warn!(
+                        "application wallpaper (pid {}) not attached within {:?}",
+                        s.child_pid,
+                        WINDOW_SEARCH_TIMEOUT
+                    );
+                }
+            });
+        if let Err(error) = result {
+            shared.searching.store(false, Ordering::Release);
+            tracing::warn!("could not start the application discovery thread: {error}");
+        }
+    }
+
     /// Owns a running application wallpaper process tree; kills it on [`stop`](Self::stop) or
     /// drop.
     pub struct ApplicationWallpaperProcess {
@@ -407,30 +449,10 @@ mod imp {
                 stopped: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
                 reattach_pending: AtomicBool::new(false),
+                searching: AtomicBool::new(false),
                 attach_lock: Mutex::new(()),
             });
-            on_helper_thread(&shared, |s| {
-                let deadline = Instant::now() + WINDOW_SEARCH_TIMEOUT;
-                while !s.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
-                    if s.suspended.load(Ordering::Acquire) {
-                        s.reattach_pending.store(true, Ordering::Release);
-                        return;
-                    }
-                    if find_window_of(&s.pids()).is_some() {
-                        s.attach();
-                        return;
-                    }
-                    std::thread::sleep(WINDOW_POLL);
-                }
-                if !s.stopped.load(Ordering::Acquire) {
-                    tracing::warn!(
-                        "application wallpaper (pid {}) showed no window within {:?}",
-                        s.child_pid,
-                        WINDOW_SEARCH_TIMEOUT
-                    );
-                    s.reattach_pending.store(true, Ordering::Release);
-                }
-            });
+            discover(&shared, true);
             Ok(Self {
                 child: Some(child),
                 shared,
@@ -475,9 +497,7 @@ mod imp {
                 self.shared.reattach_pending.store(true, Ordering::Release);
                 return;
             }
-            on_helper_thread(&self.shared, |s| {
-                s.attach();
-            });
+            discover(&self.shared, true);
         }
 
         pub fn is_suspended(&self) -> bool {
@@ -494,6 +514,9 @@ mod imp {
                 return;
             }
             let Some(h) = *s.hwnd.lock() else {
+                if !s.job.process_ids().is_empty() {
+                    discover(s, false);
+                }
                 return;
             };
             let hwnd = HWND(h as *mut _);
@@ -507,7 +530,13 @@ mod imp {
                     GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
                 )
             };
-            if !exists || (attached && placed) {
+            if !exists {
+                if !s.job.process_ids().is_empty() {
+                    discover(s, false);
+                }
+                return;
+            }
+            if attached && placed {
                 return;
             }
             on_helper_thread(&self.shared, move |s| {
@@ -559,10 +588,8 @@ mod imp {
                 if suspend { "suspended" } else { "resumed" },
                 pids.len()
             );
-            if !suspend && s.reattach_pending.load(Ordering::Acquire) {
-                on_helper_thread(s, |s| {
-                    s.attach();
-                });
+            if !suspend && (s.reattach_pending.load(Ordering::Acquire) || s.hwnd.lock().is_none()) {
+                discover(s, true);
             }
         }
 
@@ -676,7 +703,7 @@ mod tests {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::*;
 
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        let script = "Start-Sleep -Milliseconds 900; Add-Type -AssemblyName System.Windows.Forms; \
                       $f = New-Object System.Windows.Forms.Form; $f.Text = 'tp-app-test'; \
                       [System.Windows.Forms.Application]::Run($f)";
         let mut cmd = std::process::Command::new("cmd.exe");
@@ -688,6 +715,10 @@ mod tests {
             height: 270,
         };
         let mut p = ApplicationWallpaperProcess::spawn_command(cmd, rect).unwrap();
+        p.set_suspended(true);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(p.hwnd().is_none(), "GUI is still starting while paused");
+        p.set_suspended(false);
         let raw = p
             .wait_for_window(WINDOW_SEARCH_TIMEOUT + std::time::Duration::from_secs(2))
             .expect("window found");

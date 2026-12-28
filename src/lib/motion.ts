@@ -162,8 +162,7 @@ export function useLeaving<T>(
       });
     }, ms);
     timers.current.push(timer);
-    // `key` is expected to stay the same for the life of the list.
-  }, [items, ms]);
+  }, [items, key, ms]);
 
   const result: Presence<T>[] = items.map((item) => ({ item, leaving: false }));
   const present = new Set(items.map(key));

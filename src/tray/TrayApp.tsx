@@ -11,7 +11,7 @@ import {
   photoAlbumTitle,
   photoPreviewSrc,
   safeAlbumUrl,
-  WALLPAPER_TYPE_LABEL,
+  wallpaperTypeLabel,
   wallpaperPreviewSrc,
 } from '../lib/paperFormat';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
@@ -121,7 +121,7 @@ export const TrayApp: React.FC = () => {
   const currentDetails = noAlbums
     ? 'Choose a saved album in Photography'
     : currentWallpaper
-      ? `${WALLPAPER_TYPE_LABEL[currentWallpaper.type]} · ${formatBytes(currentWallpaper.bytes)}`
+      ? `${wallpaperTypeLabel(currentWallpaper.type)} · ${formatBytes(currentWallpaper.bytes)}`
       : currentPhoto?.width && currentPhoto?.height
         ? `${currentPhoto.width} × ${currentPhoto.height} · ${formatBytes(currentPhoto.bytes)}`
         : null;
@@ -132,10 +132,8 @@ export const TrayApp: React.FC = () => {
     : '';
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure) return;
-    // The display's own source (a playlist stays a playlist), not only the item that failed.
     const source: WallpaperSource = activeMonitor.activeSource;
-    dismissWallpaperError(activeMonitor.monitorId);
-    run(() => applyMonitorSource(activeMonitor.monitorId, source));
+    run(() => applyMonitorSource(activeMonitor.monitorId, source, loadFailure.wallpaperId));
   };
 
   const showPhotos = async () => {

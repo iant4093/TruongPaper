@@ -97,6 +97,10 @@ async function verifyStudio(files) {
   try {
     await mark('Native ' + files.phase + ' started in ' + navigator.userAgent);
     await wait(() => button('Creator'), 'Studio');
+    if (files.phase.startsWith('library')) {
+      await library();
+      return report('Native Library checks complete', 'done');
+    }
     if (files.phase.startsWith('photos')) {
       await photography();
       return report('Native Photography checks complete', 'done');
@@ -117,7 +121,13 @@ async function verifyStudio(files) {
         p.layers.length === 2 && p.layers[0].asset === p.layers[1].asset,
         'Duplicated layers must share media',
       );
-      await mark('Created saved project with one shared asset');
+      await click('Add image');
+      await wait(() => all('[data-layer]').length === 3, 'another image for undo');
+      await saved();
+      await click('Delete layer');
+      await saved();
+      await fixtureStep('creator-undo-retained');
+      await mark('Saved with one shared asset and another still available to Undo');
       change(field('Project title'), restored);
       assert(
         JSON.parse(localStorage.getItem('truongpaper.creator.draft.v1'))?.project.title ===
@@ -153,6 +163,7 @@ async function verifyStudio(files) {
     await click('Export project');
     await wait(() => !$('.cr-editor [inert]'), 'folder export');
     await click('Back to projects');
+    await fixtureStep('creator-quit-cleaned');
     await mark('Recovery, missing media, relink, undo, redo and portable export passed');
     await click('Import');
     await click('Open folder');
@@ -174,6 +185,14 @@ async function verifyStudio(files) {
         original.project.title === restored,
       'Import overwrote the source project',
     );
+    await click('Hide Blue field copy', document, { altKey: true });
+    await click('Hide Blue field copy');
+    await saved();
+    await fixtureStep('creator-solo-thumbnail');
+    await click('Exit solo');
+    await click('Undo');
+    await saved();
+    await mark('Full-project thumbnail saved while soloing an image');
     await mark('Forcing a failed disk save after importing a new copy');
     await fixtureStep('block-save');
     await click('Add image');
@@ -185,6 +204,15 @@ async function verifyStudio(files) {
     assert(all('[data-layer]').length === 3, 'Cancel lost an edit');
     await fixtureStep('check-cancel');
     await click('Back to projects');
+    await wait(() => $('.confirm-dialog'), 'second discard prompt');
+    await fixtureStep('creator-unblock');
+    window.dispatchEvent(new Event('pagehide'));
+    await sleep(800);
+    const duringDiscard = await ipc('creator_open', {
+      wallpaperId: independent.wallpaperId,
+      copy: false,
+    });
+    assert(duringDiscard.project.layers.length === 2, 'Save retried while awaiting discard');
     await click('Discard changes');
     await wait(() => $('.cr-gallery'), 'projects after round trip');
     await fixtureStep('check-discard');
@@ -192,6 +220,18 @@ async function verifyStudio(files) {
     assert(reopened.project.layers.length === 2 && !reopened.missing.length, 'Lost saved copy');
     assert(!localStorage.getItem('truongpaper.creator.draft.v1'), 'Discard left a draft');
     await mark('Cancel kept both files, discard removed only the unused copy');
+    await fixtureStep('creator-empty-media');
+    await click('Independent portable copy');
+    await wait(() => button('Relink'), 'empty file offered for repair');
+    assert(button('Export project').disabled, 'Empty-file project allowed export');
+    await click('Relink');
+    await wait(() => !$('.cr-missing'), 'empty file replaced');
+    await saved();
+    await click('Back to projects');
+    assert(
+      (await project('Independent portable copy')).missing.length === 0,
+      'Empty file not repaired',
+    );
     await mark('Reopened a portable folder, decoded its media and edited a separate copy');
     await exercises();
     await report('Native editor checks complete', 'done');
@@ -209,12 +249,313 @@ async function verifyStudio(files) {
       'fail',
     );
   }
+  async function library() {
+    const paths = files.paths;
+    const wallpaperId = 'workshop:' + paths.id;
+    const list = () => ipc('library_list_wallpapers');
+    const scan = () => ipc('steam_sync_local_folders');
+    const current = async () => (await ipc('monitors_list'))[0];
+    const { monitorId } = await current();
+    const set = (source) => ipc('monitor_apply_wallpaper', { monitorId, source });
+    const apply = (id) => set({ kind: 'workshop', wallpaperId: id });
+    const remove = (id) => ipc('library_delete_wallpaper', { wallpaperId: id });
+    const prop = (propKey, propValue) =>
+      ipc('monitor_update_property', { wallpaperId, propKey, propValue });
+    const playlistName = 'Restart fixture';
+    const draftName = 'Unfinished playlist edit';
+    const savedPlaylist = async () =>
+      (await ipc('playlist_list')).find((p) => p.name === playlistName);
+    const expectFailure = async (work, why) => {
+      try {
+        await work;
+      } catch {
+        return;
+      }
+      throw Error(why);
+    };
+    const verifyRestored = async () => {
+      const item = (await list()).find((w) => w.wallpaperId === wallpaperId);
+      assert(
+        item?.isFavorite && item.userProperties.speed === 3 && item.adjustments.zoom === 1.5,
+        'Lost customization',
+      );
+      const presets = (await ipc('wallpaper_list_presets'))[wallpaperId];
+      assert(presets?.length === 1 && presets[0].name === 'Initial', 'Lost or duplicated preset');
+    };
+    if (files.phase === 'library-reopen') {
+      await wait(async () => (await current()).activeSource.kind === 'none', 'stop on restart');
+      await fixtureStep('library-stopped');
+      await verifyRestored();
+      assert(
+        !(await list()).some((w) => w.title === 'Original clip' || w.title === 'Legacy preset'),
+        'Removed item returned',
+      );
+      const original = await savedPlaylist();
+      assert(original, 'Draft overwrote the saved playlist on restart');
+      await click('Playlists');
+      await wait(() => label('Playlist name')?.value === draftName, 'restored playlist edit');
+      await click('Cancel', $('.playlist-editor').parentElement);
+      await wait(() => !label('Playlist name') && button('Edit ' + playlistName), 'cancel draft');
+      await click('Library');
+      await wait(() => label('Search library'), 'Library after cancellation');
+      await click('Playlists');
+      await click('Edit ' + playlistName);
+      await wait(() => label('Playlist name')?.value === playlistName, 'original playlist');
+      assert(
+        (await savedPlaylist())?.playlistId === original.playlistId,
+        'Cancel replaced playlist',
+      );
+      await click('Cancel', $('.playlist-editor').parentElement);
+      await mark(
+        'Restart preserved No wallpaper, customizations, removals and a cancellable playlist edit',
+      );
+      return;
+    }
+    await click('Library');
+    await wait(() => label('Search library'), 'Library loaded');
+    await fill('Search library', 'unsupported');
+    await click('Details for Legacy preset');
+    const details = await wait(() => label('Wallpaper details'), 'legacy details');
+    assert(!button('Set as wallpaper', details), 'Unsupported project offers Apply');
+    await expectFailure(apply('local:old-preset'), 'Unsupported project activated');
+    await click('Remove from library…', details);
+    await click('Remove', await wait(() => $('[role="alertdialog"]'), 'confirm'));
+    await wait(
+      async () => !(await list()).some((w) => w.title === 'Legacy preset'),
+      'legacy removal',
+    );
+    await mark('Older unsupported project is searchable and removable without activating');
+
+    await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: true });
+    await set({ kind: 'photo_api' });
+    await fixtureStep('photo-presented');
+    if (paths.windows) {
+      const bad = await ipc('library_import_local', { path: paths.program });
+      const args = { wallpaperId: bad.wallpaperId };
+      await ipc('wallpaper_approve_application', args);
+      assert(await ipc('wallpaper_application_approved', args), 'Approval did not persist');
+      const photoId = async () =>
+        (await ipc('photo_get_status')).currentPhotoByMonitor[monitorId]?.id;
+      const before = await photoId();
+      await expectFailure(apply(bad.wallpaperId), 'Invalid executable started');
+      assert(
+        (await current()).activeSource.kind === 'photo_api' &&
+          before &&
+          (await photoId()) === before,
+        'A failed program launch replaced the photo or its selection',
+      );
+      await fixtureStep('photo-presented');
+      await ipc('photo_rotate_next', { monitorId });
+      await wait(async () => (await photoId()) !== before, 'Next after failed application');
+      await fixtureStep('photo-presented');
+      await remove(bad.wallpaperId);
+      await mark(
+        'Approved application launch failure preserved the visible photo, saved source and Next',
+      );
+    }
+
+    const clip = await ipc('library_import_local', { path: paths.video });
+    for (const mode of ['library-break-video', 'library-bad-type']) {
+      await fixtureStep(mode);
+      await expectFailure(
+        ipc('library_import_local', { path: paths.video }),
+        'Invalid replacement was accepted',
+      );
+      assert(
+        (await list()).find((w) => w.wallpaperId === clip.wallpaperId)?.title === 'Original clip',
+        'Reimport lost the working clip',
+      );
+    }
+    await apply(clip.wallpaperId);
+    await fixtureStep('library-clip');
+    await fixtureStep('library-cycle');
+    await fixtureStep('library-clip');
+    await mark('Original clip decodes after two bad replacements and three tray reopen cycles');
+    const retryClip = async () => {
+      await fixtureStep('library-break-player');
+      const card = await wait(() => $('.load-error-card'), 'late video load failure', 15000);
+      await click('Try again', card);
+      await fixtureStep('library-clip');
+      await wait(() => !$('.load-error-card'), 'successful Retry dismissed the warning');
+      assert((await current()).activeWallpaperId === clip.wallpaperId, 'Retry changed wallpaper');
+    };
+    await retryClip();
+    await mark('Try again replaced a failed video player with a fresh decoded frame');
+    await fixtureStep('library-battery');
+    await fixtureStep('library-clip');
+    await mark(
+      'A battery still was presented and the same running video returned on power restore',
+    );
+    await set({ kind: 'none' });
+    await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: false });
+
+    assert(
+      (await scan()).some((w) => w.wallpaperId === wallpaperId),
+      'Workshop scan',
+    );
+    await ipc('library_set_favorite', { wallpaperId, favorite: true });
+    await prop('speed', 3);
+    await ipc('monitor_update_adjustments', {
+      wallpaperId,
+      adjustments: { zoom: 1.5, volume: 0.4 },
+    });
+    const preset = await ipc('wallpaper_save_preset', { wallpaperId, presetName: 'Initial' });
+    await apply(wallpaperId);
+    await fixtureStep('library-reset');
+    await prop('text', 'Before reset');
+    await fixtureStep('library-edited');
+    await fixtureStep('library-reload');
+    await mark('Web reload kept the live property, zoom, volume and visible document');
+    await ipc('wallpaper_apply_preset', { wallpaperId, presetId: preset.presetId });
+    await fixtureStep('library-reset');
+    await set({ kind: 'none' });
+    await mark('A live Web wallpaper reset a property without a default');
+
+    await fixtureStep('library-missing');
+    assert(
+      !(await scan()).some((w) => w.wallpaperId === wallpaperId),
+      'Offline item remained visible',
+    );
+    await fixtureStep('library-rename');
+    assert(
+      (await scan()).find((w) => w.wallpaperId === wallpaperId)?.title === 'Returned wallpaper',
+      'Stale title',
+    );
+    await verifyRestored();
+    await apply(wallpaperId);
+    await fixtureStep('library-reset');
+    await ipc('backup_export', { path: paths.backup });
+    await remove(wallpaperId);
+    const summary = await ipc('backup_import', { path: paths.backup });
+    assert(
+      summary.missingWorkshopIds.includes(paths.id),
+      'Backup did not identify missing wallpaper',
+    );
+    await ipc('backup_export', { path: paths.interim });
+    await fixtureStep('library-waiting');
+    await fixtureStep('library-reinstall');
+    await scan();
+    await verifyRestored();
+    assert((await current()).activeWallpaperId === wallpaperId, 'Delayed restore lost the display');
+    await fixtureStep('library-reset');
+    await mark(
+      'Folder return, pending re-export and delayed restore preserved display, favorite, properties and preset',
+    );
+
+    const playlist = await ipc('playlist_save', {
+      playlist: {
+        playlistId: '',
+        name: 'Delete while playing',
+        mode: 'workshop_only',
+        intervalSeconds: 3600,
+        items: [wallpaperId, clip.wallpaperId].map((id) => ({ kind: 'workshop', wallpaperId: id })),
+      },
+    });
+    const selection = { kind: 'playlist', playlistId: playlist.playlistId };
+    await set(selection);
+    assert((await current()).activeWallpaperId === wallpaperId, 'Wrong playlist start');
+    await ipc('playback_next', { monitorId });
+    await wait(
+      async () => (await current()).activeWallpaperId === clip.wallpaperId,
+      'second playlist entry',
+    );
+    await fixtureStep('library-clip');
+    await retryClip();
+    assert(
+      (await current()).activeSource.playlistId === playlist.playlistId,
+      'Retry left playlist',
+    );
+    await expectFailure(
+      ipc('monitor_apply_wallpaper', {
+        monitorId,
+        source: selection,
+        retryWallpaperId: wallpaperId,
+      }),
+      'An outdated retry replaced the current video',
+    );
+    await fixtureStep('library-clip');
+    await mark('Retry kept the second playlist entry and ignored a stale retry');
+    // Submit Stop on the actual release event, even if the temporary fallback
+    // is already None. Polling after deletion could test an unrelated later stop.
+    const event = 'wallpaper://changed';
+    let deleting = false;
+    let stop;
+    const eventId = await ipc('plugin:event|listen', {
+      event,
+      target: { kind: 'Any' },
+      handler: window.__TAURI_INTERNALS__.transformCallback(({ payload }) => {
+        if (!deleting || stop || payload.monitorId !== monitorId) return;
+        if (payload.source.kind === 'none' || payload.source.kind === 'photo_api')
+          stop = set({ kind: 'none' });
+      }),
+    });
+    try {
+      deleting = true;
+      await remove(clip.wallpaperId);
+      deleting = false;
+      assert(stop, 'Deletion completed before Stop was submitted during the handoff');
+      await stop;
+    } finally {
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener(event, eventId);
+      await ipc('plugin:event|unlisten', { event, eventId });
+    }
+    assert((await current()).activeSource.kind === 'none', 'Older removal undid a newer stop');
+    await fixtureStep('library-stopped');
+    const remaining = (await ipc('playlist_list')).find(
+      (p) => p.playlistId === playlist.playlistId,
+    );
+    assert(
+      remaining.items.length === 1 && remaining.items[0].wallpaperId === wallpaperId,
+      'Playlist was not repaired',
+    );
+    await mark('Playlist handoff respected the newer stop and retained its other wallpaper');
+    // Use the editor for this fixture. The direct IPC playlist above did not
+    // populate Studio's in-memory list.
+    await click('Playlists');
+    const create = await wait(
+      () => button('New playlist') || button('Create your first playlist'),
+      'playlist creator',
+    );
+    await click(create);
+    await wait(() => label('Playlist name'), 'new playlist');
+    await fill('Playlist name', playlistName);
+    await click('Photos');
+    await click('Save playlist');
+    await click('Edit ' + playlistName);
+    await wait(() => label('Playlist name')?.value === playlistName, 'edit saved playlist');
+    await fill('Playlist name', draftName);
+    await click('Library');
+    await wait(() => label('Search library'), 'leave unsaved playlist');
+    assert(await savedPlaylist(), 'Unsaved edit changed the original playlist');
+    await mark('Saved playlist has an outstanding edit for the restart check');
+  }
+
   async function photography() {
     const status = () => ipc('photo_get_status');
     const monitors = await ipc('monitors_list');
     assert(monitors.length, 'No test display');
     const { monitorId } = monitors[0];
     const current = (s) => s.currentPhotoByMonitor[monitorId];
+    if (files.phase === 'photos-resume') {
+      // Check the actual cold start. Applying a source here would mask a broken restore.
+      const playlist = (await ipc('playlist_list')).find((p) => p.name === 'Album rotation');
+      assert(playlist?.intervalSeconds === 1800, 'Timed playlist was not persisted');
+      const initial = await status();
+      assert(initial.noAlbumsSelected && current(initial)?.id === 'forest', 'Lost saved photo');
+      await fixtureStep('photo-presented');
+      const display = (await ipc('monitors_list')).find((m) => m.monitorId === monitorId);
+      assert(display.activeSource.playlistId === playlist.playlistId, 'Restart lost playlist');
+      await ipc('photo_clear_cache');
+      assert(current(await status())?.id === 'forest', 'Clear cache removed the restored photo');
+      await fixtureStep('photo-presented');
+      await ipc('photo_blacklist_and_skip', { photoId: 'forest' });
+      await fixtureStep('photo-system');
+      assert(!current(await status()), 'Hide left the restored photo attached');
+      await mark(
+        'Timed startup retained the last photo with no albums and protected it until Hide',
+      );
+      return;
+    }
     for (const m of monitors) {
       await ipc('monitor_apply_wallpaper', {
         monitorId: m.monitorId,
@@ -326,7 +667,7 @@ async function verifyStudio(files) {
       await waitStatus((s) => current(s)?.id === 'peak-a', 'previously hidden photo');
       await fixtureStep('photo-presented');
       await mark(
-        'Manual reset restored hidden IDs, retained on-screen history and allowed redisplay',
+        'Manual reset restored hidden IDs and an unplugged display did not reserve the only photo',
       );
 
       await click('Playlists');
@@ -334,8 +675,45 @@ async function verifyStudio(files) {
       await wait(() => label('Playlist name'), 'new playlist editor');
       await fill('Playlist name', 'Album rotation');
       await click('Photos');
+      await click('Library');
+      await wait(() => !label('Playlist name'), 'left the editor');
+      await click('Playlists');
+      await wait(
+        () => label('Playlist name')?.value === 'Album rotation',
+        'restored playlist draft',
+      );
+      await click(field('Change every'));
+      const manual = await wait(
+        () => all('[role="option"]').find((o) => o.textContent.includes('Never (manual only)')),
+        'manual playlist option',
+      );
+      await click(manual);
       await click('Save playlist');
       await wait(() => button('Edit Album rotation'), 'saved photo playlist');
+      const saved = (await ipc('playlist_list')).find((p) => p.name === 'Album rotation');
+      assert(saved?.intervalSeconds === 0, 'Manual playlist was clamped to a timed interval');
+      const bundle = {
+        format: 'truongpaper-playlists',
+        version: 1,
+        playlists: [
+          { ...saved, playlistId: 'pending-copy' },
+          { ...saved, name: 'Overwritten original' },
+        ],
+      };
+      let rejected = false;
+      try {
+        await ipc('playlist_import', { bundle });
+      } catch (error) {
+        rejected = String(error).includes('already exists');
+      }
+      const after = await ipc('playlist_list');
+      assert(
+        rejected && after.length === 1 && after[0].name === saved.name,
+        'A failed playlist import changed the library',
+      );
+      await mark(
+        'Playlist draft survived navigation, manual rotation saved and failed import rolled back',
+      );
       await click('Library');
       await click('Set as wallpaper: Album rotation');
       await wait(() => button('Currently using Album rotation'), 'active playlist');
@@ -349,6 +727,12 @@ async function verifyStudio(files) {
       await wait(async () => !(await display()).userPaused, 'resumed playlist');
       await click('Photography');
       const card = await wait(() => $('.photo-current'), 'current playlist photo');
+      await wait(
+        () =>
+          button('Switch to Photos') &&
+          $('.photo-use-here')?.textContent.includes('showing a photo from a playlist'),
+        'playlist photo identified without changing source',
+      );
       await click('Hide', card);
       await waitStatus((s) => s.blacklistCount === 1 && !current(s), 'empty photo playlist');
       await fixtureStep('photo-system');
@@ -359,6 +743,15 @@ async function verifyStudio(files) {
       await mark(
         'Playlist survived pause, resume, hiding the last photo and changing photo source',
       );
+      await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: false });
+      await ipc('photo_set_filter', { mode: 'albums', featuredOnly: false });
+      await ipc('playlist_save', { playlist: { ...saved, intervalSeconds: 1800 } });
+      await waitStatus(
+        (s) => s.noAlbumsSelected && current(s)?.id === 'forest',
+        'timed restart setup',
+      );
+      await fixtureStep('photo-presented');
+      await mark('Timed photo playlist ready for restart with all albums disabled');
     }
   }
   async function exercises() {
@@ -497,12 +890,19 @@ async function verifyStudio(files) {
         clientY: art().top + 20,
       }),
     );
-    await next();
-    assert(art().width > before, 'Wheel zoom ineffective');
+    await wait(() => art().width > before, 'wheel zoom');
+    const expectZoom = async (label, factor) => {
+      const expected = factor * before;
+      await wait(
+        () =>
+          field('Canvas zoom').textContent.trim() === label && Math.abs(art().width - expected) < 2,
+        `${label} canvas width ${expected} (measured ${art().width} in stage ${stage.clientWidth} × ${stage.clientHeight})`,
+      );
+    };
     await choose('Canvas zoom', '200%');
-    assert(Math.abs(art().width - 2 * before) < 2, 'Canvas zoom factor');
+    await expectZoom('200%', 2);
     await click('Fit and recenter');
-    assert(Math.abs(art().width - before) < 2, 'Fit did not restore artwork size');
+    await expectZoom('Fit', 1);
     await report('Restore window', 'large');
     await wait(() => innerWidth > 1000, 'normal window');
     await sleep(350);
@@ -642,6 +1042,20 @@ async function verifyStudio(files) {
     await click('Unlock selection');
     await click('Ungroup layers');
     assert(!$('.cr-group'), 'Ungroup');
+    await click('Add shape');
+    await key('a', { ctrlKey: true });
+    await key('g', { ctrlKey: true });
+    await click(row('Moon'));
+    await click(row('Mist'), document, { ctrlKey: true });
+    await key('g', { ctrlKey: true });
+    assert(all('.cr-group').length === 2, 'Regroup split a group across the layer list');
+    await click('Collapse Group 1');
+    assert(row('Moon') && row('Mist') && !row('Heading') && !row('Shape'), 'Wrong collapsed rows');
+    await click('Select group Group 1');
+    await key('Delete');
+    assert(all('[data-layer]').length === 2 && row('Moon') && row('Mist'), 'Wrong grouped delete');
+    for (let i = 0; i < 4; i++) await key('z', { ctrlKey: true });
+    assert(!$('.cr-group') && all('[data-layer]').length === 3, 'Undo regroup');
     await click(row('Moon'));
     await click(row('Mist'), document, { ctrlKey: true });
     assert(all('.cr-layer.selected').length === 2, 'Additive selection');
@@ -965,7 +1379,17 @@ async function verifyStudio(files) {
       await click('Delete layer');
       await saved();
       await back();
-      await click('Duplicate ' + title);
+      button('Duplicate ' + title).click();
+      button('Library').click();
+      await wait(() => label('Search library'), 'leave during duplicate');
+      // Reopening the source waits for any copy holding its native project lock.
+      await project(title);
+      await fixtureStep('creator-copy-cleaned');
+      await click('Creator');
+      await wait(() => button('Duplicate ' + title), 'return after abandoned duplicate');
+      button('Duplicate ' + title).click();
+      await sleep(0);
+      assert(button('Current wallpaper')?.disabled || $('.cr-editor'), 'Competing open allowed');
       await wait(() => label('Project title'), 'duplicate project');
       await fill('Project title', 'Frame benchmark');
       await saved();
@@ -1038,11 +1462,46 @@ async function verifyStudio(files) {
       assert(frames > 60 && changes >= 4 && worst < 3000 && !$('.cr-problem'), 'Preview stalled');
       await click('Exit preview');
       await back();
+      while (bench.project.layers.length < 100) {
+        const i = bench.project.layers.length;
+        bench.project.layers.push({
+          ...shape,
+          id: 'extra' + i,
+          name: 'Extra ' + i,
+          keys: [],
+          controls: [],
+        });
+      }
+      await ipc('creator_save', {
+        wallpaperId: bench.wallpaperId,
+        project: bench.project,
+        preview: null,
+      });
+      await click('Frame benchmark');
+      await wait(() => all('[data-layer]').length === 100, '100 layers');
+      await click(row('Extra 99'));
+      await key('Delete');
+      assert(all('[data-layer]').length === 99, 'Delete at layer limit');
+      button('Add image').click();
+      await Promise.resolve();
+      if ($('.cr-workarea[inert]')) assert(button('Undo').disabled, 'Undo enabled during import');
+      await wait(
+        () => all('[data-layer]').length === 100 && !$('.cr-workarea[inert]'),
+        'import at layer limit',
+      );
+      await saved();
+      assert((await project('Frame benchmark')).project.layers.length === 100, 'Layer limit save');
+      await back();
     }
     async function desktop() {
       await mark('Checking paused apply, resume and live edits on the native desktop');
       await ipc('settings_update', {
-        settings: { pauseOnFullscreen: false, pauseOnMaximized: false, batteryPolicy: 'continue' },
+        settings: {
+          pauseOnFullscreen: false,
+          pauseOnMaximized: false,
+          batteryPolicy: 'continue',
+          fpsCap: 30,
+        },
       });
       await click('New wallpaper');
       await fill('Project title', 'Live sample');
@@ -1063,6 +1522,10 @@ async function verifyStudio(files) {
         await wait(() => window.__verifiedPixel === rgb, 'wallpaper colors ' + rgb, 15000);
       };
       await confirm('242fc1');
+      await fixtureStep('creator-fps-30');
+      await ipc('settings_update', { settings: { fpsCap: 60 } });
+      await fixtureStep('creator-fps-60');
+      await fixtureStep('creator-audio-off');
       await click('Expand timeline');
       await click('Add Position key');
       await fill('Opacity value', 0);
@@ -1077,11 +1540,32 @@ async function verifyStudio(files) {
       await hex('#12B745');
       await saved();
       await confirm('12b745');
+      const speed = (playbackSpeed) =>
+        ipc('monitor_update_adjustments', { wallpaperId, adjustments: { playbackSpeed } });
+      await fixtureStep('creator-rate-watch');
+      await speed(2);
+      await fixtureStep('creator-rate-set');
+      await click('Add video');
+      await wait(() => button('Hide Motion') && !$('.cr-workarea[inert]'), 'live video import');
+      await saved();
+      await fixtureStep('creator-rate-playing');
+      await ipc('playback_set_paused', { monitorId: null, paused: true });
+      await fixtureStep('creator-rate-paused');
+      await speed(1.5);
+      await fixtureStep('creator-rate-changed');
+      await ipc('playback_set_paused', { monitorId: null, paused: false });
+      await fixtureStep('creator-rate-resumed');
+      await speed(1);
+      await click('Delete layer');
+      await saved();
+      await confirm('12b745');
+      await click(row('Shape'));
       await fill('Width', 500);
       await fill('Height', 500);
       await click('Effects');
       await fill('Strength value', 100);
       await saved();
+      await fixtureStep('creator-audio-on');
       await confirm('101521', 'silence');
       await confirm('12b745', 'bass');
       await confirm('101521', 'silence');
@@ -1163,7 +1647,13 @@ async function verifyStudio(files) {
       await click(row('Greeting'));
       assert(field('Text content').value === 'Twilight', 'Scene text conversion');
       await fill('Text content', 'Dawn');
+      await fill('Project title', 'Converted twilight');
       await saved();
+      const converted = await project('Converted twilight');
+      assert(
+        converted.project.layers.some((l) => l.name === 'Unlit solid' && l.color === '#000000'),
+        'Converted brightness',
+      );
       await back();
       await click('Import');
       await fill('Search your Library', 'CI Twilight');

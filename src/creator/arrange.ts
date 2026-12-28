@@ -89,8 +89,12 @@ export function selectedGroup(doc: Project, rows: Layer[]) {
 export function groupLayers(doc: Project, ids: string[], group = newId()) {
   const inside = doc.layers.filter((l) => ids.includes(l.id));
   if (inside.length < 2 || inside.some((l) => l.locked) || selectedGroup(doc, inside)) return doc;
-  const top = doc.layers.indexOf(inside[inside.length - 1]);
-  const unselected = doc.layers.slice(0, top).filter((l) => !ids.includes(l.id));
+  // Place the new group above the entire source block. Splitting that
+  // block would put its lower members under the wrong header.
+  const last = inside[inside.length - 1];
+  let top = doc.layers.indexOf(last);
+  while (last.group && doc.layers[top + 1]?.group === last.group) top++;
+  const unselected = doc.layers.slice(0, top + 1).filter((l) => !ids.includes(l.id));
   return tidy({
     ...doc,
     groups: { ...doc.groups, [group]: 'Group ' + (Object.keys(doc.groups ?? {}).length + 1) },

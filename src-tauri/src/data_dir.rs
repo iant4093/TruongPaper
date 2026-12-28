@@ -33,6 +33,7 @@ pub struct Layout {
 pub struct Opened {
     pub layout: Layout,
     pub moved_from: Option<PathBuf>,
+    pub legacy_roots: Vec<PathBuf>,
     pub error: Option<String>,
 }
 
@@ -67,7 +68,13 @@ fn items(old: &Path, old_local: &Path, db_name: &str) -> Vec<Item> {
 /// Moves the first old folder (in `old_dirs` order) that has a database into `home`, once.
 /// `old_local` is Tauri's local app-id folder. Runs before the database opens or any helper
 /// starts.
-pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) -> Opened {
+pub fn open(
+    home: &Home,
+    old_dirs: &[PathBuf],
+    old_local: &Path,
+    db_name: &str,
+) -> std::io::Result<Opened> {
+    data_home::recover(home)?;
     let old = old_dirs
         .iter()
         .find(|dir| dir.join(db_name).is_file())
@@ -77,7 +84,9 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) 
     let outcome = data_home::migrate(home, &items(&old, old_local, db_name));
     data_home::prune_backups(home);
     if !outcome.current {
-        return Opened {
+        // A failed rollback must be retried before opening SQLite in an empty folder.
+        data_home::recover(home)?;
+        return Ok(Opened {
             layout: Layout {
                 home: old.clone(),
                 data: old.clone(),
@@ -85,8 +94,9 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) 
                 auto_update: old_local.to_path_buf(),
             },
             moved_from: None,
+            legacy_roots: Vec::new(),
             error: outcome.error,
-        };
+        });
     }
     let moved = !outcome.moved.is_empty();
     // The Mac's wallpaper settings may still point at a lock screen picture by its old path.
@@ -95,7 +105,7 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) 
         let _ =
             std::os::unix::fs::symlink(home.data().join("lock-screen"), old.join("lock-screen"));
     }
-    Opened {
+    Ok(Opened {
         layout: Layout {
             home: home.root.clone(),
             data: home.data(),
@@ -103,8 +113,31 @@ pub fn open(home: &Home, old_dirs: &[PathBuf], old_local: &Path, db_name: &str) 
             auto_update: home.root.clone(),
         },
         moved_from: moved.then_some(old),
+        legacy_roots: old_dirs.to_vec(),
         error: outcome.error,
+    })
+}
+
+/// A crash can occur after layout.json is committed but before opening the DB.
+/// Mark the repair in the same transaction as the rewritten paths, including for
+/// installs upgraded by older versions which missed verbatim Windows paths.
+pub fn repair_moved_paths(
+    conn: &Connection,
+    roots: &[PathBuf],
+    data: &Path,
+) -> truongpaper_core::CoreResult<usize> {
+    const KEY: &str = "library_paths_repaired_v2";
+    if roots.is_empty() || truongpaper_core::get_setting::<bool>(conn, KEY)?.unwrap_or(false) {
+        return Ok(0);
     }
+    let tx = conn.unchecked_transaction()?;
+    let mut changed = 0;
+    for root in roots {
+        changed += rewrite_moved_paths(&tx, root, data)?;
+    }
+    truongpaper_core::set_setting(&tx, KEY, &true)?;
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Points stored absolute paths that start with `old_dir` at `new_dir` (case-insensitive, as
@@ -123,22 +156,27 @@ pub fn rewrite_moved_paths(
         .trim_end_matches(['\\', '/'])
         .to_string();
     let mut changed = 0;
-    for (table, column) in [
-        ("wallpaper_configs", "install_dir"),
-        ("wallpaper_configs", "preview_path"),
-        // Application wallpapers the user already agreed to run.
-        ("application_approvals", "exe_path"),
-    ] {
-        changed += conn.execute(
-            &format!(
-                "UPDATE {table}
+    const PREFIX: &str = r"\\?\";
+    let old = old.strip_prefix(PREFIX).unwrap_or(&old);
+    let new = new.strip_prefix(PREFIX).unwrap_or(&new);
+    for prefix in ["", PREFIX] {
+        for (table, column) in [
+            ("wallpaper_configs", "install_dir"),
+            ("wallpaper_configs", "preview_path"),
+            // Application wallpapers the user already agreed to run.
+            ("application_approvals", "exe_path"),
+        ] {
+            changed += conn.execute(
+                &format!(
+                    "UPDATE {table}
                  SET {column} = ?2 || substr({column}, length(?1) + 1)
                  WHERE lower(substr({column}, 1, length(?1))) = lower(?1)
                    AND (length({column}) = length(?1)
                         OR substr({column}, length(?1) + 1, 1) IN ('\\', '/'))"
-            ),
-            params![old, new],
-        )?;
+                ),
+                params![format!("{prefix}{old}"), format!("{prefix}{new}")],
+            )?;
+        }
     }
     Ok(changed)
 }
@@ -176,7 +214,7 @@ mod tests {
         let home = Home::at(root.join("TruongPaper"));
         let roaming = root.join("roaming");
         std::fs::write(old.join("auto_update.json"), r#"{"enabled":true}"#).unwrap();
-        let opened = open(&home, &[roaming, old.clone()], &old, "truongpaper.db");
+        let opened = open(&home, &[roaming, old.clone()], &old, "truongpaper.db").unwrap();
         assert_eq!(opened.error, None);
         assert_eq!(opened.moved_from.as_deref(), Some(old.as_path()));
         assert_eq!(opened.layout.data, home.data());
@@ -199,7 +237,7 @@ mod tests {
         assert!(!old.join("wallpapers").exists());
 
         // Next start: nothing moves again.
-        let again = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
+        let again = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db").unwrap();
         assert_eq!(again.moved_from, None);
         assert_eq!(again.layout.data, home.data());
         let _ = std::fs::remove_dir_all(&root);
@@ -213,7 +251,7 @@ mod tests {
         // Something already named like the Steam folder blocks that rename.
         std::fs::create_dir_all(home.data().join("steam-downloader")).unwrap();
         std::fs::write(home.data().join("steam-downloader/x"), "in the way").unwrap();
-        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
+        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db").unwrap();
         assert!(opened.error.is_some());
         assert_eq!(opened.layout.data, old);
         assert!(old.join("wallpapers/workshop/1/project.json").is_file());
@@ -228,10 +266,90 @@ mod tests {
         let root = temp("fresh");
         let home = Home::at(root.join("TruongPaper"));
         let old = root.join("com.iantruong.truongpaper");
-        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db");
+        let opened = open(&home, std::slice::from_ref(&old), &old, "truongpaper.db").unwrap();
         assert_eq!(opened.layout.data, home.data());
         assert_eq!(opened.moved_from, None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_move_chooses_the_restored_database_or_the_committed_one() {
+        for committed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::at(dir.path().join("TruongPaper"));
+            let roaming = old_folder(dir.path());
+            let local = dir.path().join("local");
+            let db = "truongpaper.db";
+            let original = roaming.join(db);
+            let backup = dir.path().join("saved.db");
+            let dest = home.data().join(db);
+            std::fs::create_dir_all(home.data()).unwrap();
+            std::fs::rename(&original, &backup).unwrap();
+            std::fs::copy(&backup, &dest).unwrap();
+            let assets = home.data().join("wallpapers");
+            std::fs::rename(roaming.join("wallpapers"), &assets).unwrap();
+            let journal = serde_json::json!({
+                "copied": [dest], "renamed": [[roaming.join("wallpapers"),assets]],
+                "backed_up": [[original,backup]]
+            });
+            std::fs::write(home.root.join("move-journal.json"), journal.to_string()).unwrap();
+            if committed {
+                std::fs::write(
+                    home.root.join("layout.json"),
+                    r#"{"version":1,"moved_at":1}"#,
+                )
+                .unwrap();
+                Connection::open(&dest)
+                    .unwrap()
+                    .execute("INSERT INTO t VALUES(4)", [])
+                    .unwrap();
+            }
+            let roots = [local.clone(), roaming.clone()];
+            let result = open(&home, &roots, &local, db).unwrap();
+            assert_eq!(result.error, None);
+            assert_eq!(result.moved_from, (!committed).then_some(roaming));
+            assert_eq!(result.layout.data, home.data());
+            assert!(assets.join("workshop/1/project.json").is_file());
+            let count: i64 = Connection::open(&dest)
+                .unwrap()
+                .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, if committed { 4 } else { 3 });
+            assert!(!home.root.join("move-journal.json").exists());
+        }
+    }
+
+    #[test]
+    fn incomplete_paths_are_repaired_after_restart_including_verbatim_and_approvals() {
+        let conn = crate::state::test_db();
+        let old = PathBuf::from(r"C:\Profile\OLD");
+        let new = Path::new(r"C:\Profile\New");
+        let base = r"\\?\C:\Profile\old\wallpapers\app";
+        conn.execute("INSERT INTO wallpaper_configs (wallpaper_id,title,wallpaper_type,install_dir,preview_path,updated_at) VALUES ('x','App','application',?1,?1 || '\\preview.png',1)",[base]).unwrap();
+        conn.execute("INSERT INTO application_approvals (wallpaper_id,exe_path,exe_bytes,exe_modified_ms,approved_at) VALUES ('x',?1 || '\\item.exe',1,2,3)",[base]).unwrap();
+        let roots = [old];
+        // A failed final update leaves the original paths eligible for retry.
+        conn.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE ON application_approvals BEGIN SELECT RAISE(ABORT,'retry'); END;").unwrap();
+        assert!(repair_moved_paths(&conn, &roots, new).is_err());
+        let item = crate::db::get_wallpaper(&conn, "x").unwrap().unwrap();
+        assert_eq!(item.install_dir, base);
+        conn.execute_batch("DROP TRIGGER interrupt;").unwrap();
+        assert_eq!(repair_moved_paths(&conn, &roots, new).unwrap(), 3);
+        let item = crate::db::get_wallpaper(&conn, "x").unwrap().unwrap();
+        assert_eq!(item.install_dir, r"\\?\C:\Profile\New\wallpapers\app");
+        assert_eq!(
+            item.preview_path.unwrap(),
+            format!(r"{}\preview.png", item.install_dir)
+        );
+        let exe: String = conn
+            .query_row(
+                "SELECT exe_path FROM application_approvals WHERE wallpaper_id='x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exe, format!(r"{}\item.exe", item.install_dir));
+        assert_eq!(repair_moved_paths(&conn, &roots, new).unwrap(), 0);
     }
 
     #[test]

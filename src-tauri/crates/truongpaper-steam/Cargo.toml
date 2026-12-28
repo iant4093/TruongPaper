@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 truongpaper-core = { path = "../truongpaper-core" }
+truongpaper-we-formats = { path = "../truongpaper-we-formats" }
 anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

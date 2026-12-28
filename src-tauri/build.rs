@@ -74,6 +74,7 @@ const APP_COMMANDS: &[&str] = &[
     "wallpaper_approve_application",
     "playlist_list",
     "playlist_save",
+    "playlist_import",
     "playlist_delete",
     "settings_get",
     "settings_update",

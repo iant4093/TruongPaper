@@ -198,7 +198,9 @@ export function LayerList({
     </span>
   );
   const elements: ReactNode[] = [];
-  const seen = new Set<string>();
+  // Older documents can have non-adjacent members. Repeat their heading
+  // rather than silently changing compositing order on open.
+  let previousGroup: string | undefined;
   for (let i = layers.length - 1; i >= 0; i--) {
     const l = layers[i],
       active = selected.includes(l.id),
@@ -206,15 +208,14 @@ export function LayerList({
     const title = group ? (doc.groups?.[group] ?? 'Group') : '';
     if (filtered && !(l.name + ' ' + l.kind + ' ' + title).toLowerCase().includes(filtered))
       continue;
-    if (group && !seen.has(group)) {
+    if (group && previousGroup !== group) {
       const children = ids(group);
       const hidden = closed.includes(group) && !filtered;
-      seen.add(group);
       const members = layers.filter((p) => p.group === group);
       const allHidden = members.every((p) => p.hidden);
       elements.push(
         <div
-          key={group}
+          key={group + ':' + l.id}
           data-index={i}
           className={
             'cr-layer cr-group' + (children.every((id) => selected.includes(id)) ? ' selected' : '')
@@ -258,6 +259,7 @@ export function LayerList({
         </div>,
       );
     }
+    previousGroup = group;
     if (group && closed.includes(group) && !filtered && renaming !== l.id) continue;
     const chosen = active ? selected : [l.id];
     const asset =

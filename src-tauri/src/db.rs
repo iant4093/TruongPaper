@@ -47,6 +47,7 @@ pub struct WallpaperRow {
     pub user_properties_json: String,
     pub adjustments_json: String,
     pub is_favorite: bool,
+    pub updated_at: i64,
 }
 
 impl WallpaperRow {
@@ -62,7 +63,15 @@ impl WallpaperRow {
     /// Returns `None` when the folder or its `project.json` is gone.
     pub fn to_item(&self, default_fit: IpcFitMode) -> Option<WallpaperItem> {
         let project_json = read_project_json(Path::new(&self.install_dir))?;
-        Some(WallpaperItem {
+        Some(self.item_with_project(default_fit, project_json))
+    }
+
+    pub(crate) fn item_with_project(
+        &self,
+        default_fit: IpcFitMode,
+        project_json: Value,
+    ) -> WallpaperItem {
+        WallpaperItem {
             wallpaper_id: self.wallpaper_id.clone(),
             workshop_id: self.workshop_id.clone(),
             title: self.title.clone(),
@@ -80,7 +89,7 @@ impl WallpaperRow {
             user_properties: self.user_properties(),
             adjustments: self.adjustments(default_fit),
             is_favorite: self.is_favorite,
-        })
+        }
     }
 }
 
@@ -92,7 +101,8 @@ pub fn read_project_json(install_dir: &Path) -> Option<Value> {
 
 const WALLPAPER_COLUMNS: &str = "wallpaper_id, workshop_id, title, wallpaper_type, install_dir,
     preview_path, bytes, audio_reactive, user_properties_json, adjustments_json,
-    EXISTS(SELECT 1 FROM wallpaper_favorites f WHERE f.wallpaper_id = wallpaper_configs.wallpaper_id)";
+    EXISTS(SELECT 1 FROM wallpaper_favorites f WHERE f.wallpaper_id = wallpaper_configs.wallpaper_id),
+    updated_at";
 
 fn wallpaper_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WallpaperRow> {
     Ok(WallpaperRow {
@@ -107,6 +117,7 @@ fn wallpaper_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WallpaperRow> {
         user_properties_json: r.get(8)?,
         adjustments_json: r.get(9)?,
         is_favorite: r.get::<_, i64>(10)? != 0,
+        updated_at: r.get(11)?,
     })
 }
 
@@ -125,7 +136,7 @@ pub fn upsert_discovered(conn: &Connection, w: &DiscoveredWorkshopWallpaper) -> 
             preview_path = excluded.preview_path,
             bytes = excluded.bytes,
             audio_reactive = excluded.audio_reactive,
-            updated_at = excluded.updated_at",
+            updated_at = MAX(wallpaper_configs.updated_at + 1, excluded.updated_at)",
         params![
             w.wallpaper_id,
             w.workshop_id,
@@ -249,6 +260,24 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
             })
             .collect();
         if items.len() != before {
+            let still_playable = items
+                .iter()
+                .any(|item| crate::scheduler::playlist_item_allowed(playlist.mode, item));
+            if !still_playable {
+                // Disconnected displays do not have a live host to switch away from the
+                // empty playlist. Repair the persisted source for reconnect as well.
+                for (id, source) in monitor_sources(conn)? {
+                    if matches!(&source, WallpaperSource::Playlist { playlist_id } if playlist_id == &playlist.playlist_id)
+                    {
+                        set_monitor_source(conn, &id, &WallpaperSource::PhotoApi)?;
+                    }
+                }
+                conn.execute(
+                    "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                    [&playlist.playlist_id],
+                )
+                .map_err(e)?;
+            }
             conn.execute(
                 "UPDATE playlists SET items_json = ?1, updated_at = ?2 WHERE playlist_id = ?3",
                 params![
@@ -422,7 +451,10 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
     if playlist.playlist_id.trim().is_empty() {
         playlist.playlist_id = new_id("playlist");
     }
-    playlist.interval_seconds = playlist.interval_seconds.max(MIN_PLAYLIST_INTERVAL_SECONDS);
+    // Zero is the explicit manual-only choice; keep existing ten-second intervals intact.
+    if playlist.interval_seconds != 0 {
+        playlist.interval_seconds = playlist.interval_seconds.max(MIN_PLAYLIST_INTERVAL_SECONDS);
+    }
     if let Some(t) = playlist.transition.as_mut() {
         t.transition_type = crate::models::IpcTransitionType::from_setting(&t.transition_type)
             .as_str()
@@ -740,6 +772,7 @@ mod tests {
                 user_properties_json: "{}".into(),
                 adjustments_json: "{}".into(),
                 is_favorite: false,
+                updated_at: 0,
             };
             let item = row.to_item(IpcFitMode::FitBlur).unwrap();
             assert_eq!(item.windows_only, expected, "{ty}");
@@ -820,11 +853,13 @@ mod tests {
         let mut renamed = saved.clone();
         renamed.name = "Night".into();
         renamed.mode = PlaylistMode::PhotosOnly;
+        renamed.interval_seconds = 0;
         save_playlist(&conn, renamed).unwrap();
         let all = list_playlists(&conn).unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].name, "Night");
         assert_eq!(all[0].mode, PlaylistMode::PhotosOnly);
+        assert_eq!(all[0].interval_seconds, 0);
         assert_eq!(all[0].items, saved.items);
         assert!(get_playlist(&conn, &saved.playlist_id).unwrap().is_some());
         assert!(save_playlist(
@@ -936,6 +971,51 @@ mod tests {
         assert_eq!(
             items,
             vec![PlaylistItem::PhotoApiDraw, workshop("workshop:2")]
+        );
+    }
+
+    #[test]
+    fn removing_the_only_playable_wallpaper_repairs_offline_displays() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        let saved = save_playlist(
+            &conn,
+            Playlist {
+                playlist_id: "only".into(),
+                name: "Offline".into(),
+                mode: PlaylistMode::WorkshopOnly,
+                interval_seconds: 0,
+                items: vec![
+                    PlaylistItem::PhotoApiDraw,
+                    PlaylistItem::Workshop {
+                        wallpaper_id: "workshop:1".into(),
+                    },
+                ],
+                transition: None,
+            },
+        )
+        .unwrap();
+        set_monitor_source(
+            &conn,
+            "offline",
+            &WallpaperSource::Playlist {
+                playlist_id: saved.playlist_id.clone(),
+            },
+        )
+        .unwrap();
+        save_playlist_position(&conn, "offline", &saved.playlist_id, 1).unwrap();
+        delete_wallpaper(&conn, "workshop:1").unwrap();
+        assert_eq!(
+            monitor_sources(&conn).unwrap()["offline"],
+            WallpaperSource::PhotoApi
+        );
+        assert!(load_playlist_positions(&conn).unwrap().is_empty());
+        assert_eq!(
+            get_playlist(&conn, &saved.playlist_id)
+                .unwrap()
+                .unwrap()
+                .items,
+            vec![PlaylistItem::PhotoApiDraw]
         );
     }
 

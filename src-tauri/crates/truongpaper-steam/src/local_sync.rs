@@ -225,6 +225,7 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("scene")
+        .trim()
         .to_ascii_lowercase();
     // `preview` comes from downloaded content, so keep it inside the item folder.
     let preview_rel = project_json

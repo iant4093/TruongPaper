@@ -102,6 +102,9 @@ pub fn check(app: &AppHandle, step: &str) {
             "ci-peaks",
             [20, 90, 190],
         );
+        // Only this disconnected display has the sole offline candidate assigned.
+        // Next on the live display must still be able to use it.
+        assign_photo_to_monitor(&conn, "offline-panel", "peak-a").unwrap();
         return;
     }
     let until = Instant::now() + Duration::from_secs(18);

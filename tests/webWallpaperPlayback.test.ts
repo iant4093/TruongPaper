@@ -13,6 +13,7 @@ function page() {
   class Media extends EventTarget {
     paused = true;
     ended = false;
+    playbackRate = 1;
     private level = 1;
     get volume() {
       return this.level;
@@ -63,6 +64,7 @@ function page() {
   );
   const interval = vi.fn((_handler: () => void, _delay?: number) => ++timerId);
   const win = {
+    __truongpaper_frame_time: undefined as number | undefined,
     requestAnimationFrame(callback: (time: number) => void) {
       pending.set(++next, callback);
       return next;
@@ -108,6 +110,7 @@ function page() {
   });
   return {
     win,
+    Media,
     playing,
     idle,
     animation,
@@ -125,6 +128,22 @@ function page() {
     },
   };
 }
+
+it('applies the current rate to detached Creator videos on first play and resume', async () => {
+  const { win, Media } = page();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  const video = new Media();
+  await video.play();
+  expect(video.playbackRate).toBe(2);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 0.5 });
+  expect(video.playbackRate).toBe(0.5);
+  win.__truongpaper_set_paused(true);
+  video.dispatchEvent(new Event('pause'));
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1.5 });
+  win.__truongpaper_set_paused(false);
+  expect(video.paused).toBe(false);
+  expect(video.playbackRate).toBe(1.5);
+});
 
 it('freezes canvas frames, animations and playing media, then resumes the same work', async () => {
   const { win, frame, playing, idle, animation } = page();
@@ -208,6 +227,7 @@ it('applies playback speed to media, animations and the frame clock, and the pic
   win.requestAnimationFrame(draw);
   frame(1500);
   expect(draw).toHaveBeenLastCalledWith(2000);
+  expect(win.__truongpaper_frame_time).toBe(1500);
 
   win.__truongpaper_apply_web_adjustments({
     playbackSpeed: 1,

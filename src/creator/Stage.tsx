@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -102,6 +103,8 @@ export function transformGroup(
 }
 interface Props {
   canvas: RefObject<HTMLCanvasElement | null>;
+  painter: RefObject<Painter | null>;
+  preserveMedia: boolean;
   doc: Project;
   dir: string;
   layer?: Layer;
@@ -110,6 +113,7 @@ interface Props {
   playing: boolean;
   preview: boolean;
   target?: { width: number; height: number };
+  panelWidth: number;
   view: Camera;
   setView: (view: Camera) => void;
   space: MutableRefObject<SpacePan>;
@@ -126,6 +130,8 @@ interface Props {
 }
 export function Stage({
   canvas,
+  painter,
+  preserveMedia,
   doc,
   dir,
   layer,
@@ -134,6 +140,7 @@ export function Stage({
   playing,
   preview,
   target,
+  panelWidth,
   view,
   setView,
   space,
@@ -150,7 +157,6 @@ export function Stage({
 }: Props) {
   const time = loopTime(elapsed, doc.duration);
   const viewport = useRef<HTMLDivElement>(null);
-  const painter = useRef<Painter | null>(null);
   const drag = useRef<(Gesture & { startPoses: Map<string, Pose> }) | null>(null);
   const pan = useRef<{ x: number; y: number } | null>(null);
   const [area, setArea] = useState([0, 0]);
@@ -185,14 +191,20 @@ export function Stage({
   const cell = Math.max(1, Math.round(doc.width / 24));
   const drawPoster = useRef(onPoster);
   drawPoster.current = onPoster;
-  useLayoutEffect(() => {
-    const el = viewport.current!;
-    const sync = () => setArea([el.clientWidth, el.clientHeight]);
-    sync();
-    const observer = new ResizeObserver(sync);
-    observer.observe(el);
-    return () => observer.disconnect();
+  const measure = useCallback(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const { clientWidth: w, clientHeight: h } = el;
+    setArea((size) => (size[0] === w && size[1] === h ? size : [w, h]));
   }, []);
+  // WebKit can deliver ResizeObserver after the next zoom gesture. Measure
+  // changes we control before paint so Fit and wheel zoom use the new layout.
+  useLayoutEffect(() => measure(), [measure, panelWidth, preview]);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport.current!);
+    return () => observer.disconnect();
+  }, [measure]);
   useLayoutEffect(() => {
     if (!canvas.current) return;
     const player = createPainter(canvas.current, {
@@ -219,17 +231,20 @@ export function Stage({
       player.dispose();
       painter.current = null;
     };
-  }, [dir, canvas]);
+  }, [dir, canvas, painter]);
   useLayoutEffect(() => {
     const beat = (period: number) => Math.pow(1 - (elapsed % period) / period, 3);
     painter.current?.draw(doc, elapsed, {
       playing,
+      preserveMedia,
       cover: preview,
       pointer: preview || playing ? pointer : undefined,
       audio: demo ? { bass: beat(520), mid: beat(260), treble: beat(130) } : audio,
     });
   }, [
     doc,
+    painter,
+    preserveMedia,
     elapsed,
     playing,
     preview,

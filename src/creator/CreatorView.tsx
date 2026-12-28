@@ -25,6 +25,7 @@ import { templates } from './templates';
 import { blank, type Project } from './model';
 import { createPainter } from './runtime';
 import {
+  abandonCopy,
   recoverDraft,
   releaseMedia,
   fresh,
@@ -147,18 +148,35 @@ export function CreatorView({
   request,
   onConsumed,
   onEditing,
+  onOpening,
 }: {
   request: string | null;
   onConsumed: () => void;
   onEditing: (editing: boolean) => void;
+  onOpening?: (opening: boolean) => void;
 }) {
   const library = useAppStore((s) => s.wallpapers);
+  const removing = useAppStore((s) => s.removingWallpaperIds);
   const [draft, setDraft] = useState(readDraft);
   const [session, setSession] = useState<Session | null>(null);
   const [picker, setPicker] = useState(false);
   const [search, setSearch] = useState('');
   const [source, setSource] = useState<WallpaperItem | null>(null);
   const [busy, setBusy] = useState(false);
+  const opening = useRef(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    onOpening?.(busy);
+    return () => {
+      if (busy) onOpening?.(false);
+    };
+  }, [busy, onOpening]);
   const projects = library.filter(isManaged);
   // An import can finish after the user has navigated away. Only a mounted
   // workspace should be able to hide Studio's navigation.
@@ -175,17 +193,27 @@ export function CreatorView({
   }, []);
   const edit = useCallback(
     async (item: WallpaperItem, copy = false) => {
+      if (session || opening.current || removing.includes(item.wallpaperId)) return;
+      opening.current = true;
       setBusy(true);
       try {
         const result = await openProject(item, copy);
+        if (
+          !mounted.current ||
+          useAppStore.getState().removingWallpaperIds.includes(item.wallpaperId)
+        ) {
+          if (copy) await abandonCopy(result);
+          return;
+        }
         begin(result);
       } catch (e) {
         toast.error(e, 'Could not open project');
       } finally {
+        opening.current = false;
         setBusy(false);
       }
     },
-    [begin],
+    [begin, removing, session],
   );
   const handled = useRef<string | null>(null);
   useEffect(() => {
@@ -194,13 +222,20 @@ export function CreatorView({
       return;
     }
     if (handled.current === request) return;
+    // Never hand another document to a mounted editor, even if a request
+    // was queued by a dialog before the first open finished.
+    if (session || busy || opening.current || removing.includes(request)) {
+      handled.current = request;
+      onConsumed();
+      return;
+    }
     const item = library.find((w) => w.wallpaperId === request);
     if (!item) return;
     handled.current = request;
     onConsumed();
     if (isManaged(item)) void edit(item);
     else setSource(item);
-  }, [request, library, onConsumed, edit, draft]);
+  }, [request, library, onConsumed, edit, draft, busy, session, removing]);
   const fromFolder = async () => {
     setBusy(true);
     try {
@@ -285,7 +320,8 @@ export function CreatorView({
         </div>
       </div>
     );
-  if (session) return <Editor session={session} exit={() => setSession(null)} />;
+  if (session)
+    return <Editor key={session.wallpaperId} session={session} exit={() => setSession(null)} />;
   return (
     <div className="cr-gallery">
       <div className="view-header">
@@ -336,7 +372,10 @@ export function CreatorView({
         <div className="cr-projects">
           {projects.map((item) => (
             <div key={item.wallpaperId}>
-              <button disabled={busy} onClick={() => void edit(item)}>
+              <button
+                disabled={busy || removing.includes(item.wallpaperId)}
+                onClick={() => void edit(item)}
+              >
                 <Thumb src={wallpaperPreviewSrc(item)} alt="" height="auto" />
                 <strong>{item.title}</strong>
               </button>
@@ -344,7 +383,7 @@ export function CreatorView({
                 className="cr-icon"
                 title="Duplicate as a new project"
                 aria-label={'Duplicate ' + item.title}
-                disabled={busy}
+                disabled={busy || removing.includes(item.wallpaperId)}
                 onClick={() => void edit(item, true)}
               >
                 <Copy size={15} />
@@ -365,7 +404,7 @@ export function CreatorView({
         <Compatibility
           key={source.wallpaperId}
           item={source}
-          busy={busy}
+          busy={busy || removing.includes(source.wallpaperId)}
           close={close}
           back={picker ? () => setSource(null) : undefined}
           accept={() => void edit(source, true)}
@@ -394,7 +433,7 @@ export function CreatorView({
                   key={item.wallpaperId}
                   className="cr-source"
                   onClick={() => setSource(item)}
-                  disabled={busy}
+                  disabled={busy || removing.includes(item.wallpaperId)}
                 >
                   <Thumb src={wallpaperPreviewSrc(item)} alt="" height={46} lazy />
                   <div>

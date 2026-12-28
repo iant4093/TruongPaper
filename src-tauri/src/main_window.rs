@@ -89,7 +89,7 @@ pub fn show(app: &AppHandle) {
     }
     if let Some(window) = crate::studio::window(app) {
         let _ = window.unminimize();
-        let _ = window.show();
+        crate::studio::set_visible(&window, true);
         let _ = window.set_focus();
     }
 }
@@ -138,11 +138,11 @@ pub fn hide_to_tray(window: &WebviewWindow) {
         let later = window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(650));
-            let _ = later.hide();
+            crate::studio::set_visible(&later, false);
         });
         return;
     }
-    let _ = window.hide();
+    crate::studio::set_visible(window, false);
 }
 
 /// Whether this start should stay in the tray: started at login, or reopened hidden by an
@@ -158,9 +158,9 @@ pub fn starts_hidden(relaunch: Option<Relaunch>) -> bool {
 /// Opens the window the way this start calls for (see [`starts_hidden`]).
 pub fn open_on_start(window: &WebviewWindow, relaunch: Option<Relaunch>) {
     if starts_hidden(relaunch) {
-        let _ = window.hide();
+        crate::studio::set_visible(window, false);
     } else if relaunch == Some(Relaunch::Background) {
-        let _ = window.show();
+        crate::studio::set_visible(window, true);
     } else {
         show(window.app_handle());
     }

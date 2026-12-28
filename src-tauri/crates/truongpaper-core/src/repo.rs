@@ -2356,6 +2356,19 @@ mod tests {
         assert!(updated.featured);
         assert_eq!(updated.album_slug, "s");
         assert_eq!(updated.last_shown_at, before.last_shown_at);
+        set_favorite(&conn, "seen", true).unwrap();
+        let demoted = ["ready", "seen"].map(deck_entry);
+        sync_photo_deck(&mut conn, &filter().deck_key(), &demoted, 3).unwrap();
+        assert!(pop_next_queued_photo(&conn, &dir.0, &f).unwrap().is_none());
+        let seen = get_history_entry(&conn, "seen").unwrap().unwrap();
+        assert!(!seen.featured);
+        assert_eq!(seen.last_shown_at, before.last_shown_at);
+        assert!(
+            get_cached_photo(&conn, "seen")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
     }
 
     #[test]

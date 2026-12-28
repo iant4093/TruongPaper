@@ -87,6 +87,7 @@ export interface AppState {
   loaded: boolean;
   /** The last `refreshAll` failed (cleared by the next success). */
   loadFailed: boolean;
+  studioVisible: boolean;
   monitors: MonitorInfo[];
   selectedMonitorId: string | null;
   selectedWallpaperId: string | null;
@@ -531,6 +532,7 @@ export const useAppStore = create<AppState>((set, get) => {
     removingWallpaperIds: [],
     loaded: false,
     loadFailed: false,
+    studioVisible: true,
     monitors: [],
     selectedMonitorId: readSelectedMonitor(),
     selectedWallpaperId: null,
@@ -611,6 +613,9 @@ export const useAppStore = create<AppState>((set, get) => {
       };
 
       const subscriptions: Array<Promise<UnlistenFn>> = [
+        listen<boolean>('studio://visibility', ({ payload }) => set({ studioVisible: payload }), {
+          target: 'main',
+        }),
         listen<WallpaperChangedPayload>('wallpaper://changed', ({ payload }) => {
           const { monitorId, source, currentItem } = payload;
           const wallpaper = currentItem && 'wallpaperId' in currentItem ? currentItem : null;

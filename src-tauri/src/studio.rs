@@ -1,7 +1,9 @@
 //! Studio, TruongPaper's main window: built from its `tauri.conf.json` entry on first open
 //! (`create: false`), so a login start never loads its web view, and the tray's own items.
 
-use tauri::{AppHandle, Listener, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Listener, Manager, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::tray::Item;
 
@@ -51,10 +53,23 @@ pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
     Some(window)
 }
 
+// WebView2 can report a visible document after its top-level window was
+// hidden. Tell Studio about successful native transitions as well.
+pub(crate) fn set_visible(window: &WebviewWindow, visible: bool) {
+    let result = if visible {
+        window.show()
+    } else {
+        window.hide()
+    };
+    if result.is_ok() {
+        let _ = window.emit_to(STUDIO_LABEL, "studio://visibility", visible);
+    }
+}
+
 /// Opens Studio without taking focus from what the user is doing.
 pub fn show_in_background(app: &AppHandle) {
     if let Some(window) = window(app) {
-        let _ = window.show();
+        set_visible(&window, true);
     }
 }
 

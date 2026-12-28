@@ -383,18 +383,31 @@ async function test() {
   // Let Studio release its view while the wallpaper keeps running. A second
   // launch must reach the original process and rebuild a responsive gallery.
   await app.locator('.cr-gallery').waitFor();
+  const visible = () => ipc('plugin:window|is_visible', { label: 'main' });
+  assert.equal(await visible(), true, 'Studio was hidden before clicking Close');
   await click('Close window');
+  const hideDeadline = Date.now() + 7000;
+  while (await visible()) {
+    assert.ok(Date.now() < hideDeadline, 'The native Studio window never hid');
+    await delay(100);
+  }
+  console.log(
+    'Native Studio hidden, document state',
+    await app.evaluate(() => document.visibilityState),
+  );
   const dormantDeadline = Date.now() + 40000;
-  while (!(await app.evaluate(() => document.hidden && !document.querySelector('.cr-gallery')))) {
-    assert.ok(Date.now() < dormantDeadline, 'Studio did not hide and release the gallery');
+  while (await app.evaluate(() => !!document.querySelector('.cr-gallery'))) {
+    assert.ok(Date.now() < dormantDeadline, 'Hidden Studio did not release the gallery');
     await delay(250);
   }
+  assert.equal(await visible(), false, 'Studio reopened before the second launch');
   console.log('Verified hidden Studio unmounted the gallery before relaunch');
   execFileSync(join(process.env.LOCALAPPDATA, 'TruongPaper', 'truongpaper.exe'), [], {
     timeout: 12000,
     windowsHide: true,
   });
   await app.waitForFunction(() => !document.hidden && document.querySelector('.cr-gallery'));
+  assert.equal(await visible(), true, 'Second launch did not restore the native window');
   assert.ok((await ipc('monitors_list')).some((m) => m.activeWallpaperId === wallpaperId));
   await onDesktop(true);
   await click('Library');

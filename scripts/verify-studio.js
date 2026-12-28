@@ -371,6 +371,18 @@ async function verifyStudio(files) {
     await fixtureStep('library-cycle');
     await fixtureStep('library-clip');
     await mark('Original clip decodes after two bad replacements and three tray reopen cycles');
+    await fixtureStep('library-break-player');
+    const card = await wait(() => $('.load-error-card'), 'late video load failure', 15000);
+    await click('Try again', card);
+    await fixtureStep('library-clip');
+    await wait(() => !$('.load-error-card'), 'successful Retry dismissed the warning');
+    assert((await current()).activeWallpaperId === clip.wallpaperId, 'Retry changed wallpaper');
+    await mark('Try again replaced a failed video player with a fresh decoded frame');
+    await fixtureStep('library-battery');
+    await fixtureStep('library-clip');
+    await mark(
+      'A battery still was presented and the same running video returned on power restore',
+    );
     await set({ kind: 'none' });
     await ipc('photo_toggle_album', { albumSlug: 'ci-peaks', enabled: false });
 
@@ -380,12 +392,17 @@ async function verifyStudio(files) {
     );
     await ipc('library_set_favorite', { wallpaperId, favorite: true });
     await prop('speed', 3);
-    await ipc('monitor_update_adjustments', { wallpaperId, adjustments: { zoom: 1.5 } });
+    await ipc('monitor_update_adjustments', {
+      wallpaperId,
+      adjustments: { zoom: 1.5, volume: 0.4 },
+    });
     const preset = await ipc('wallpaper_save_preset', { wallpaperId, presetName: 'Initial' });
     await apply(wallpaperId);
     await fixtureStep('library-reset');
     await prop('text', 'Before reset');
     await fixtureStep('library-edited');
+    await fixtureStep('library-reload');
+    await mark('Web reload kept the live property, zoom, volume and visible document');
     await ipc('wallpaper_apply_preset', { wallpaperId, presetId: preset.presetId });
     await fixtureStep('library-reset');
     await set({ kind: 'none' });

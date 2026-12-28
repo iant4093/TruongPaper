@@ -280,9 +280,13 @@ export function useProject(session: Session, canvas: RefObject<HTMLCanvasElement
     const visibility = () => {
       if (document.hidden) persist();
     };
+    const unwatch = useAppStore.subscribe((next, previous) => {
+      if (previous.studioVisible && !next.studioVisible) persist();
+    });
     document.addEventListener('visibilitychange', visibility);
     window.addEventListener('pagehide', persist);
     return () => {
+      unwatch();
       window.clearTimeout(draftTimer.current);
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('pagehide', persist);

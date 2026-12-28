@@ -412,6 +412,7 @@ describe('store → listen() event wiring', () => {
         'steam-auth://need-2fa',
         'steam-auth://qr-matrix',
         'steam-download://progress',
+        'studio://visibility',
         'system-power',
         'ui://selected-monitor',
         'wallpaper://changed',
@@ -421,6 +422,11 @@ describe('store → listen() event wiring', () => {
         'wallpaper://span-unsupported',
       ].sort(),
     );
+
+    listeners.get('studio://visibility')!({ payload: false });
+    expect(useAppStore.getState().studioVisible).toBe(false);
+    listeners.get('studio://visibility')!({ payload: true });
+    expect(useAppStore.getState().studioVisible).toBe(true);
 
     // A QR from a closed or replaced sign-in must not reopen the window.
     listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } });

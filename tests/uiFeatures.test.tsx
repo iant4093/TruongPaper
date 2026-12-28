@@ -128,6 +128,31 @@ describe('toasts and confirmations', () => {
   });
 });
 
+describe('Studio in the tray', () => {
+  it('releases and restores the view when WebView2 keeps the document visible', async () => {
+    await openApp();
+    expect(document.hidden).toBe(false);
+    vi.useFakeTimers();
+    const visible = (studioVisible: boolean) => act(() => useAppStore.setState({ studioVisible }));
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    visible(false);
+    await advance(12000);
+    visible(true);
+    await advance(9000);
+    expect(tileEls().length).toBeGreaterThan(0);
+    visible(false);
+    await advance(21000);
+    expect(tileEls()).toHaveLength(0);
+    expect(document.hidden).toBe(false);
+    visible(true);
+    await advance(100);
+    expect(tileEls().length).toBeGreaterThan(0);
+  });
+});
+
 describe('Library cards', () => {
   it('survives a saved Type sort and search for unsupported projects and keeps removal available', async () => {
     localStorage.setItem('truongpaper.library', JSON.stringify({ sort: 'type', filter: 'all' }));
@@ -1105,6 +1130,31 @@ describe('shell', () => {
 });
 
 describe('Tray popover', () => {
+  it('retries the selected display’s video without taking it off its playlist', async () => {
+    await act(async () => {
+      render(<TrayApp />);
+    });
+    await screen.findByRole('button', { name: 'Next photo' });
+    const apply = vi.fn(async () => {});
+    const { monitors } = useAppStore.getState();
+    const m = monitors[1];
+    const source = { kind: 'playlist' as const, playlistId: 'demo-playlist-1' };
+    act(() =>
+      useAppStore.setState({
+        applyMonitorSource: apply,
+        selectedMonitorId: m.monitorId,
+        monitors: [monitors[0], { ...m, activeSource: source, activeWallpaperId: NEON }],
+        wallpaperErrors: { [m.monitorId]: { wallpaperId: NEON, message: 'Decoder stopped' } },
+      }),
+    );
+    const retry = await screen.findByRole('button', { name: 'Try again' });
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(apply.mock.calls).toEqual([[m.monitorId, source]]);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBe(retry);
+  });
+
   it('shows the system wallpaper with Next disabled until albums are available', async () => {
     await act(async () => {
       render(<TrayApp />);

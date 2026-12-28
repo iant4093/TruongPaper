@@ -36,6 +36,11 @@ fn web(title: &str) {
         dir.join("index.html"),
         r#"<!doctype html><html><head><meta charset="utf-8"></head>
 <body style="background:#164e63;color:white"><p id="message"></p><script>
+const deliverVolume = window.__truongpaper_set_volume;
+window.__truongpaper_set_volume = (volume) => {
+  window.receivedVolume = volume;
+  deliverVolume(volume);
+};
 window.wallpaperPropertyListener = {
   applyUserProperties(props) {
     if (props.text) document.querySelector('#message').textContent = props.text.value ?? '';
@@ -100,6 +105,20 @@ pub fn prepare(root: &Path) {
     web("Workshop example");
 }
 
+fn active_player(app: &AppHandle) -> tauri::WebviewWindow {
+    app.state::<AppState>()
+        .host
+        .monitors_snapshot()
+        .into_iter()
+        .find_map(|(_, rt)| match rt.active {
+            truongpaper_lib::host::ActiveRuntime::Webview { label, .. } => {
+                app.get_webview_window(&label)
+            }
+            _ => None,
+        })
+        .expect("no active desktop webview")
+}
+
 fn observe(app: &AppHandle, predicate: &str) {
     let until = Instant::now() + Duration::from_secs(15);
     let probe = format!("({predicate}) ? 1 : 0");
@@ -124,6 +143,60 @@ fn observe(app: &AppHandle, predicate: &str) {
         thread::sleep(Duration::from_millis(80));
     }
     panic!("Desktop did not satisfy {predicate}");
+}
+
+/// Inject only the OS power decision. The wallpaper, renderer, cache, window
+/// bridge and persisted display selection are the app's normal implementations.
+fn battery_cycle(app: &AppHandle) {
+    use truongpaper_platform::MonitorPlaybackPolicy;
+    let state = app.state::<AppState>();
+    let player = active_player(app);
+    let (id, before) = state
+        .host
+        .monitors_snapshot()
+        .into_iter()
+        .find(|(_, rt)| {
+            matches!(&rt.active, truongpaper_lib::host::ActiveRuntime::Webview { label, .. }
+            if label == player.label())
+        })
+        .unwrap();
+    let source = db::monitor_sources(&state.db.lock()).unwrap();
+    let available = home().data().join("wallpapers/photos/peak-a.jpg");
+    assert!(available.is_file());
+    state.host.set_battery_photo(Some(available));
+    let until = Instant::now() + Duration::from_secs(14);
+    loop {
+        let current = state.host.monitor(&id).unwrap();
+        assert_eq!(current.generation, before.generation);
+        if current.policy != MonitorPlaybackPolicy::PausedBattery {
+            // The real host still polls the VM's power source in the background.
+            state
+                .host
+                .set_policy(&id, MonitorPlaybackPolicy::PausedBattery);
+        } else if state.host.battery_photo_visible(&id, &current) && !player.is_visible().unwrap() {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the cached photo never covered the desktop video"
+        );
+        thread::sleep(Duration::from_millis(80));
+    }
+    state.host.set_battery_photo(None);
+    state.host.set_policy(&id, before.policy);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !player.is_visible().unwrap() {
+        assert!(
+            Instant::now() < until,
+            "video stayed hidden after leaving battery mode"
+        );
+        thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(
+        state.host.monitor(&id).unwrap().generation,
+        before.generation
+    );
+    assert_eq!(db::monitor_sources(&state.db.lock()).unwrap(), source);
 }
 
 fn cycle_studio(app: &AppHandle) {
@@ -153,7 +226,21 @@ pub fn step(app: &AppHandle, root: &Path, step: &str) {
             r#"{"type":"Preset","file":"good.mp4"}"#,
         )
         .unwrap(),
-        "library-clip" => observe(app, "document.querySelector('video')?.readyState >= 2"),
+        "library-clip" => observe(app, "!window.brokenClip && document.querySelector('#fg-video')?.readyState >= 2 && document.querySelector('#fg-video').videoWidth > 0"),
+        "library-break-player" => {
+            // Fail only the running player. Retry must load the original local URL into a new document.
+            active_player(app).eval("window.brokenClip = true; const video = document.querySelector('#fg-video'); video.src = './absent-video.mp4'; video.load();").unwrap();
+        }
+        "library-reload" => {
+            let visible = r#"window.speedValue === 3 &&
+                document.querySelector('#message')?.textContent === 'Before reset' &&
+                document.documentElement.style.transform.includes('scale(1.5)') &&
+                Number(getComputedStyle(document.documentElement).opacity) > 0.95 &&
+                Math.abs(window.receivedVolume - 0.4) < 0.01"#;
+            observe(app, visible);
+            active_player(app).eval("window.oldDocument = true; location.reload();").unwrap();
+            observe(app, &format!("!window.oldDocument && {visible}"));
+        }
         "library-edited" => observe(
             app,
             "document.querySelector('#message')?.textContent === 'Before reset'",
@@ -162,6 +249,7 @@ pub fn step(app: &AppHandle, root: &Path, step: &str) {
             app,
             "window.speedValue === 3 && document.querySelector('#message')?.textContent === ''",
         ),
+        "library-battery" => battery_cycle(app),
         "library-cycle" => cycle_studio(app),
         "library-missing" => fs::rename(workshop(), root.join("Offline")).unwrap(),
         "library-rename" => {

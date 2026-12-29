@@ -20,16 +20,16 @@ TruongPaper draws wallpapers behind your desktop icons on every display: photos 
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/studio-library.jpg" alt="Wallpaper library"><p align="center"><sub><b>Library</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/photos-api.jpg" alt="Photography albums and settings"><p align="center"><sub><b>Photography</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/1-library.webp" alt="Wallpaper library with a photo wallpaper and three live wallpapers"><p align="center"><sub><b>Library</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/2-photography.webp" alt="Rotating photo wallpaper with its source and transition settings"><p align="center"><sub><b>Photography</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/native-workshop.jpg" alt="Steam Workshop gallery"><p align="center"><sub><b>Workshop</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/scene-inspector.jpg" alt="Wallpaper properties"><p align="center"><sub><b>Wallpaper Properties</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/3-creator.webp" alt="Live wallpaper editor with layers, canvas and timeline"><p align="center"><sub><b>Creator</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/4-workshop.webp" alt="Steam Workshop search results"><p align="center"><sub><b>Workshop</b></sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/monitors-playlists.jpg" alt="Displays and their wallpapers"><p align="center"><sub><b>Displays</b></sub></p></td>
-    <td width="50%"><img src="docs/screenshots/tray-popover.jpg" alt="Menu bar mini view"><p align="center"><sub><b>Mini View</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/5-properties.webp" alt="Playback speed, volume and per-wallpaper settings"><p align="center"><sub><b>Wallpaper Properties</b></sub></p></td>
+    <td width="50%"><img src="docs/screenshots/6-displays.webp" alt="What each display shows, with volume"><p align="center"><sub><b>Displays</b></sub></p></td>
   </tr>
 </table>
 
@@ -37,31 +37,15 @@ TruongPaper draws wallpapers behind your desktop icons on every display: photos 
 
 - **Photography:** all photos, featured or chosen albums, shuffled without repeats, sized for your displays (2560–5120 px), up to 48 new a day with a disk cache, optional caption with time, album and camera settings.
 - **Workshop:** browse, search and download from Steam Workshop (bundled `DepotDownloader`, Steam app QR sign-in), or use items from a local Steam install; import folders and videos too.
-- **Creator** lets you design a live wallpaper with layers, keyframes, effects and customizable Library controls.
+- **Creator:** design a live wallpaper from images, video, text, shapes and particles, with keyframes, effects that follow the music, and controls that show up in the Library.
+- **Import and export:** open supported Wallpaper Engine scenes as an editable copy (the original stays intact, and the report says what won't convert), or export a project as a folder another computer can import.
 - **Wallpaper Engine:** scenes (native `.pkg` / `.tex` readers, shader translation to WGSL, particles, puppets, scripts), videos, web wallpapers and Windows applications.
 - **Properties:** every wallpaper's own settings as sliders, switches and colors, plus brightness, speed, fit and presets.
 - **Displays:** a wallpaper or playlist per display, span across displays, GPU transitions, lock screen still, Windows accent color from the wallpaper.
 - **Audio:** audio-reactive wallpapers from system audio (WASAPI loopback, or a loopback device on Mac) through a 2048-point FFT.
 - **Background care:** smart pause for games, battery and lock, menu bar / tray mini view, global shortcuts, backup and restore, signed in-place updates.
 
-## Make a wallpaper
-
-1. Open **Creator**. Try **Guided tour** to animate your first title, start with a preset or choose **New wallpaper**. Drag in images or videos and add text, shapes or particles.
-2. Use the wheel to zoom around the pointer. Hold **Space** and drag to pan. **Fit and recenter** restores the view. Turn on the grid or snapping for alignment and equal spacing. Hold **Alt** to drag freely.
-3. Select a layer on the canvas or in the stack. Drag a corner to resize or the handle above it to rotate. Double-click a name to rename it. Use **Ctrl** (Mac **⌘**) and click to select several layers, or **Shift** and click for a range. Right-click for grouping, solo, lock and other actions. Solo only changes your editing view.
-4. Press **K** to set a keyframe. Move the playhead and edit the layer to record another. Expand the timeline to animate position, size, rotation and opacity independently. Only keyed properties record changes over time. Shift-click diamonds to select several, then drag, copy, paste or delete them together. Type a time in seconds for precise placement. Use **Space** for playback.
-5. In **Effects**, try a sample, set a precise value or reset an effect. **Monitor system audio** uses system output while the editor is visible. macOS needs a loopback device such as BlackHole. **Test with a pulse** works without a device. **Controls** lets you choose the settings exposed in the Library.
-6. Choose a display and open **Preview** to check its actual crop and saved Library overrides. Use **Fullscreen** for an unobstructed view. Press **Esc** to leave fullscreen and again to return to editing. **Set wallpaper** applies the project. Saved edits update that display automatically.
-
-Drag either panel edge to resize it or double-click to reset. Creator remembers the layout. After an interruption, choose **Recover project** to resume an unsaved draft. If a project file is missing, **Relink** replaces that media in all of its layers. Saving and exporting resume once all references are resolved.
-
-Projects save locally in the Library. Duplicate a project to try a different direction. **Export** creates a portable folder with the editable document, web player and referenced media. Keep the folder together and import it on another computer with **Creator → Import**. Video layers loop silently and need a codec the system webview can play.
-
-## Bring in Wallpaper Engine projects
-
-Use **Creator → Import** or the **Compatibility report** in the Library. Review the layer count and conversion notes, then choose **Open a copy**. The original stays intact. Supported scene images, solid colors, text, embedded videos and sampled animation tracks become editable. The editor flattens hierarchies and perspective. It can substitute effects and use a sprite’s first frame. SceneScript, puppet rigs, custom shaders, sounds and 3D models stay in the source. Arbitrary web and application wallpapers cannot be converted into layers.
-
-Playback supports more content than conversion. Version 2 expands SceneScript layer ordering, coordinate transforms and material controls, translates more shader operations and forwards drag and pointer events to web wallpapers. LightingV1 approximates environment lighting. Some scenes still look or behave differently.
+To make your first wallpaper, open **Creator** and choose **Guided tour**.
 
 ## Install
 

@@ -185,8 +185,8 @@ input.button { cursor: text; }
 .color-picker-hex input[aria-invalid='true'] { border-color: #bc6666; }
 .color-picker-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .color-picker-actions .button { padding: 4px 9px; font-size: 12px; }
-.tray-wallpaper-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 15px; font-weight: 600; margin-top: 4px; }
-.tray-wallpaper-meta { margin-top: 2px; color: var(--text-secondary); font-size: 12px; }
+.tray-wallpaper-title { flex-shrink: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 15px; font-weight: 600; margin-top: 4px; }
+.tray-wallpaper-meta { flex-shrink: 0; margin-top: 2px; color: var(--text-secondary); font-size: 12px; }
 .tray-wallpaper-card { position: relative; z-index: 1; padding: 14px; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .tray-wallpaper-content { min-height: 0; flex: 1; display: flex; flex-direction: column; }
 .tray-wallpaper-preview { flex: 1; min-height: 0; margin-top: 8px; overflow: hidden; }
@@ -425,7 +425,9 @@ input.button { cursor: text; }
 .tray-actions { display: flex; flex-direction: column; gap: 8px; margin-top: auto; }
 .tray-actions .button { min-height: 32px; font-size: 12px; }
 .tray-display { max-width: 100%; }
-.tray-wallpaper-preview { min-height: 160px; }
+/* The picture makes room for a long title, an offline line or an error; they never overlap. */
+.tray-wallpaper-card > .tray-actions { flex-shrink: 0; }
+.tray-load-error .load-error-details div { max-height: 54px; overflow-y: auto; }
 .tray-offline { display: flex; align-items: center; justify-content: center; gap: 6px; }
 
 /* Sidebar status line (replaces floating toasts in Studio). */

@@ -127,9 +127,12 @@ export const TrayApp: React.FC = () => {
         : null;
 
   const loadFailure = activeMonitorId ? wallpaperErrors[activeMonitorId] : undefined;
-  const failedTitle = loadFailure
-    ? (wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper')
-    : '';
+  // Its title is already shown above when it is the current one.
+  const failedTitle = !loadFailure
+    ? ''
+    : loadFailure.wallpaperId === currentWallpaper?.wallpaperId
+      ? 'It'
+      : (wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper');
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure) return;
     const source: WallpaperSource = activeMonitor.activeSource;
@@ -202,13 +205,15 @@ export const TrayApp: React.FC = () => {
       </div>
 
       {monitors.length > 1 && (
-        <Dropdown
-          label="Display"
-          className="tray-display"
-          value={activeMonitorId ?? ''}
-          options={monitors.map((m) => [m.monitorId, m.name] as const)}
-          onChange={selectMonitor}
-        />
+        <div title={activeMonitor?.name}>
+          <Dropdown
+            label="Display"
+            className="tray-display"
+            value={activeMonitorId ?? ''}
+            options={monitors.map((m) => [m.monitorId, m.name] as const)}
+            onChange={selectMonitor}
+          />
+        </div>
       )}
 
       <div className="card tray-wallpaper-card">
@@ -231,9 +236,10 @@ export const TrayApp: React.FC = () => {
               className="button"
               style={{ flex: 1 }}
               disabled={!activeMonitorId}
+              aria-label={isPaused ? 'Resume this display' : 'Pause this display'}
               onClick={() => void togglePause()}
             >
-              {isPaused ? 'Resume this display' : 'Pause this display'}
+              {isPaused ? 'Resume' : 'Pause'}
             </button>
             <button
               type="button"

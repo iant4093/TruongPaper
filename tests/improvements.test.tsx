@@ -113,7 +113,7 @@ describe('wallpaper load errors', () => {
     ).toBe(NEON);
   });
 
-  it('shows the same line in the tray popover', async () => {
+  it('shows the error in the tray popover without repeating the title above it', async () => {
     await act(async () => {
       render(<TrayApp />);
     });
@@ -128,7 +128,8 @@ describe('wallpaper load errors', () => {
         message: 'GPU lost',
       });
     });
-    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(screen.getByText('Neon Rain City')).toBeTruthy();
+    expect(screen.getByText(/It couldn.t be set as wallpaper/)).toBeTruthy();
     expect(screen.getByText('GPU lost')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
